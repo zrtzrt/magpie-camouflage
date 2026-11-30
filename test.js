@@ -1,6 +1,10 @@
 // test.js - Unit tests for Camouflage plugin (全解耦架构)
 
-import { onRequest } from './index.js';
+// 测试环境禁止 index.js 在 import 时拉起本机同步子进程：
+// 否则每次跑测试都会改写 page/real-providers.js，并留下后台进程。
+process.env.CAMOUFLAGE_NO_AUTOSYNC = '1';
+
+const { onRequest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
 
@@ -124,8 +128,16 @@ await runTest("测试 7: 生成物使用 window 全局", async () => {
   }
 });
 
-// 测试 8: 真实邮箱文本能被 PII 扫描抓出来
-await runTest("测试 8: PII 扫描能识别邮箱", async () => {
+// 测试 8: 加载插件不应触发自动同步（测试环境已禁用）
+await runTest("测试 8: CAMOUFLAGE_NO_AUTOSYNC 生效", async () => {
+  const before = fs.readFileSync(new URL("page/real-providers.js", import.meta.url), "utf8");
+  await import("./index.js");
+  const after = fs.readFileSync(new URL("page/real-providers.js", import.meta.url), "utf8");
+  if (before !== after) throw new Error("测试期间生成物被自动同步改写");
+});
+
+// 测试 9: 真实邮箱文本能被 PII 扫描抓出来
+await runTest("测试 9: PII 扫描能识别邮箱", async () => {
   const result = findSensitive("联系 alice.wang@example.com 或 13812345678");
   if (result.emails.length !== 1 || result.phones.length !== 1) throw new Error("PII 扫描漏报: " + JSON.stringify(result));
 });

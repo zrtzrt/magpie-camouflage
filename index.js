@@ -1,6 +1,69 @@
 // index.js - Magpie Gateway Middleware: 提示词伪装与替换历史记录 (全解耦架构)
 
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
 const MAX_HISTORY = 50;
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROVIDERS_FILE = path.join(PLUGIN_DIR, "page", "real-providers.js");
+const SYNC_LOCK = path.join(PLUGIN_DIR, "page", ".sync.lock");
+
+// npm 包里 page/real-*.js 是空占位（真实账号数据不进发布物），
+// 所以首次加载时必须在本机重新生成一次，否则页面是空的。
+// 注意：bun install 不执行 postinstall（实测），不能只靠安装钩子。
+function needsLocalData() {
+  try {
+    const source = fs.readFileSync(PROVIDERS_FILE, "utf8");
+    const match = source.match(/window\.REAL_PROVIDERS\s*=\s*(\[[\s\S]*\]);/);
+    if (!match) return true;
+    return JSON.parse(match[1]).length === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+function syncLockIsFresh() {
+  try {
+    const stat = fs.statSync(SYNC_LOCK);
+    return Date.now() - stat.mtimeMs < 5 * 60 * 1000;
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureLocalData() {
+  if (process.env.CAMOUFLAGE_NO_AUTOSYNC === "1") return;
+  if (!needsLocalData() || syncLockIsFresh()) return;
+  try {
+    fs.mkdirSync(path.dirname(SYNC_LOCK), { recursive: true });
+    fs.writeFileSync(SYNC_LOCK, String(Date.now()));
+    const script = path.join(PLUGIN_DIR, "scripts", "sync-once.mjs");
+    // bun 需要 `run` 子命令，node 直接传脚本路径。
+    const args = process.versions && process.versions.bun ? ["run", script] : [script];
+    // 子进程失败时必须留证据：页面插件没有终端，静默失败会表现为「数据一直是空的」。
+    let logFd = "ignore";
+    try {
+      logFd = fs.openSync(path.join(PLUGIN_DIR, "page", ".sync.log"), "a");
+    } catch (_) {
+      logFd = "ignore";
+    }
+    const child = spawn(process.execPath, args, {
+      cwd: PLUGIN_DIR,
+      detached: true,
+      stdio: ["ignore", logFd, logFd]
+    });
+    child.on("error", (error) => {
+      try { fs.appendFileSync(path.join(PLUGIN_DIR, "page", ".sync.log"), "spawn error: " + error.message + "\n"); } catch (_) {}
+    });
+    child.unref();
+  } catch (_) {
+    // 生成失败不能影响网关请求处理，页面会显示空列表。
+  }
+}
+
+ensureLocalData();
 
 /**
  * 记录一次网关替换调用历史

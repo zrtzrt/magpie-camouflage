@@ -419,17 +419,37 @@ function syncRealClients() {
   }
 }
 
-console.log("[Daemon] Magpie Camouflage History Sync Daemon Started");
-syncRealProviders();
-syncRealClients();
-
-setInterval(() => {
-  checkAppLogUpdates();
-  checkUsageUpdates();
-}, 1500);
-
-// 每 30 秒同步一次真实供应商与本机 Agent 客户端
-setInterval(() => {
+// 导出一次性同步入口：postinstall / 手动 sync 复用同一份生成逻辑，
+// 避免出现「打包一份、运行另一份」的双实现。
+export function syncOnce() {
   syncRealProviders();
   syncRealClients();
-}, 30_000);
+}
+
+function startDaemon() {
+  console.log("[Daemon] Magpie Camouflage History Sync Daemon Started");
+  syncRealProviders();
+  syncRealClients();
+
+  setInterval(() => {
+    checkAppLogUpdates();
+    checkUsageUpdates();
+  }, 1500);
+
+  // 每 30 秒同步一次真实供应商与本机 Agent 客户端
+  setInterval(() => {
+    syncRealProviders();
+    syncRealClients();
+  }, 30_000);
+}
+
+// 被 import 时只导出函数，不启动定时器；否则任何引入都会留下常驻进程。
+const invokedDirectly = (() => {
+  try {
+    return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch (_) {
+    return false;
+  }
+})();
+
+if (invokedDirectly) startDaemon();

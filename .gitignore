@@ -7,3 +7,5 @@ yarn-error.log*
 .npm/
 page/crop*.png
 .pack-backup/
+page/.sync.lock
+page/.sync.log
