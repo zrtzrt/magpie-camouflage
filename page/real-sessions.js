@@ -1,6 +1,6 @@
 // real-sessions.js - 仅包含本机真实存在的会话记录，无数据则为空
 
-const REAL_SESSIONS = [
+window.REAL_SESSIONS = [
   {
     id: "session-antigravity",
     name: "反重力真实会话 (Antigravity)",

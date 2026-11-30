@@ -81,6 +81,8 @@
   // 账号打码算法
   function formatAccount(user) {
     if (!user) return "";
+    // 数据在生成时已脱敏，这里对已含 *** 的值保持原样，避免二次打码成 ab******
+    if (user.includes("***")) return user;
     if (!isAccountMasked) return user;
     if (user.includes("@")) {
       const parts = user.split("@");

@@ -1,5 +1,5 @@
-// real-providers.js - 自动从本机 Magpie 真实配置读取
-const REAL_PROVIDERS = [
+// real-providers.js - 自动从本机 Magpie 真实配置读取（账号已脱敏）
+window.REAL_PROVIDERS = [
   {
     "id": "antigravity",
     "name": "Antigravity",
@@ -34,7 +34,7 @@ const REAL_PROVIDERS = [
     "id": "workbuddy",
     "name": "WorkBuddy",
     "icon": "workbuddy.svg",
-    "user": "蛤蛤",
+    "user": "蛤***",
     "plan": "Free plan",
     "modelsCount": 17,
     "off": false,
@@ -54,7 +54,7 @@ const REAL_PROVIDERS = [
     "id": "trae-cn",
     "name": "Trae CN",
     "icon": "trae.svg",
-    "user": "用户70160869374",
+    "user": "用***",
     "plan": "Credits",
     "modelsCount": 12,
     "off": false,
@@ -64,7 +64,7 @@ const REAL_PROVIDERS = [
     "id": "opencode-zen-free",
     "name": "OpenCode Zen Free",
     "icon": "808e1ca7659cb52e.ico",
-    "user": "API key",
+    "user": "A***",
     "plan": "OpenCode Zen Free",
     "modelsCount": 12,
     "off": false,
@@ -74,7 +74,7 @@ const REAL_PROVIDERS = [
     "id": "qwenwork",
     "name": "QwenWork",
     "icon": "d3dbde503259f194.png",
-    "user": "张仁童",
+    "user": "张***",
     "plan": "个人免费版",
     "modelsCount": 3,
     "off": false,
@@ -98,6 +98,26 @@ const REAL_PROVIDERS = [
     "plan": "已登录",
     "modelsCount": 4,
     "off": true,
+    "isGroup": false
+  },
+  {
+    "id": "mclaw",
+    "name": "MClaw",
+    "icon": "9bfce7ccdaaaa0fe.png",
+    "user": "139****2673",
+    "plan": "已登录",
+    "modelsCount": 10,
+    "off": false,
+    "isGroup": false
+  },
+  {
+    "id": "marvis",
+    "name": "腾讯 Marvis TENCENT",
+    "icon": "4636929b8040eb80.png",
+    "user": "微***",
+    "plan": "Marvis 令牌",
+    "modelsCount": 8,
+    "off": false,
     "isGroup": false
   }
 ];

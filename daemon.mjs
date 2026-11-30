@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { maskUser } from "./lib/redact.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.HOME || "";
@@ -19,6 +20,18 @@ const REAL_CLIENTS_JS_PATH = path.join(__dirname, "page/real-clients.js");
 
 const MAX_HISTORY = 50;
 
+// 生成物每 30 秒重写一次；内容没变就不落盘，避免工作区永远处于脏状态。
+function writeIfChanged(filePath, content) {
+  try {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, "utf8") === content) return false;
+    fs.writeFileSync(filePath, content, "utf8");
+    return true;
+  } catch (e) {
+    console.error("[Daemon] Error writing " + filePath + ":", e.message);
+    return false;
+  }
+}
+
 function readRoutingGroups() {
   try {
     if (fs.existsSync(PROVIDERS_CONFIG_PATH)) {
@@ -30,14 +43,23 @@ function readRoutingGroups() {
   return [];
 }
 
+function providerIdFromMember(member) {
+  if (typeof member !== "string") return "";
+  return member.split("/")[0].trim().toLowerCase();
+}
+
 function getRoutingGroupInfo(groupId) {
   if (!groupId) return null;
+  const normalized = String(groupId).replace(/^group\//, "");
   const groups = readRoutingGroups();
-  const g = groups.find((x) => x.id === groupId || x.name === groupId);
-  if (g) return { id: g.id, name: g.name || g.id, members: g.members || [] };
-  if (groupId.toLowerCase().includes("deepseek")) return { id: groupId, name: "DeepSeek-V4.1-Flash", members: [] };
-  if (groupId.toLowerCase().includes("stuck")) return { id: groupId, name: "永不卡住", members: [] };
-  return { id: groupId, name: groupId, members: [] };
+  const g = groups.find((x) => x.id === normalized || x.id === groupId || x.name === groupId);
+  if (g) {
+    const members = (g.members || []).map(providerIdFromMember).filter(Boolean);
+    return { id: g.id, name: g.name || g.id, members };
+  }
+  if (normalized.toLowerCase().includes("deepseek")) return { id: normalized, name: "DeepSeek-V4.1-Flash", members: [] };
+  if (normalized.toLowerCase().includes("stuck")) return { id: normalized, name: "永不卡住", members: [] };
+  return { id: normalized, name: normalized, members: [] };
 }
 
 function readPluginOptions() {
@@ -45,7 +67,12 @@ function readPluginOptions() {
     if (!fs.existsSync(PLUGINS_CONFIG_PATH)) return {};
     const raw = fs.readFileSync(PLUGINS_CONFIG_PATH, "utf8");
     const json = JSON.parse(raw);
-    const entry = (json.plugins || []).find((p) => p.spec && p.spec.includes("camouflage"));
+    const candidates = (json.plugins || []).filter((p) => p.spec && p.spec.toLowerCase().includes("camouflage"));
+    // 可能同时装有本地源码与 npm 版本；以前取第一条会命中已 off 的实例。
+    const entry = candidates.find((p) => p.off !== true && p.options && p.options.enabled !== false)
+      || candidates.find((p) => p.off !== true && p.options)
+      || candidates.find((p) => p.options)
+      || candidates[0];
     return entry?.options || {};
   } catch (e) {
     return {};
@@ -71,7 +98,7 @@ function saveHistoryList(list) {
     }
     list = list.slice(0, MAX_HISTORY);
     const content = `// 自动生成的伪装历史记录 (最新 ${list.length} 条)\nwindow.CAMOUFLAGE_HISTORY = ${JSON.stringify(list, null, 2)};\n`;
-    fs.writeFileSync(HISTORY_JS_PATH, content, "utf8");
+    writeIfChanged(HISTORY_JS_PATH, content);
   } catch (e) {
     console.error("[Daemon] Error saving history list:", e.message);
   }
@@ -115,7 +142,8 @@ function syncRealProviders() {
         id: p.id,
         name: p.name || p.id,
         icon: resolveProviderIcon(p),
-        user: p.account?.user || "",
+        // 账号必须在这里脱敏：该文件会被提交到公开仓库并打进 npm 包。
+        user: maskUser(p.account?.user || ""),
         plan: plan,
         modelsCount: Array.isArray(p.models) ? p.models.filter((m) => m.on).length : (typeof p.models === "number" ? p.models : 0),
         off: !!p.off,
@@ -123,8 +151,9 @@ function syncRealProviders() {
       };
     });
 
-    const fileContent = `// real-providers.js - 自动从本机 Magpie 真实配置读取\nconst REAL_PROVIDERS = ${JSON.stringify(sanitized, null, 2)};\n`;
-    fs.writeFileSync(REAL_PROVIDERS_JS_PATH, fileContent, "utf8");
+    // 必须是 window.REAL_PROVIDERS：页面以普通 <script> 加载，顶层 const 不会挂到 window 上。
+    const fileContent = `// real-providers.js - 自动从本机 Magpie 真实配置读取（账号已脱敏）\nwindow.REAL_PROVIDERS = ${JSON.stringify(sanitized, null, 2)};\n`;
+    writeIfChanged(REAL_PROVIDERS_JS_PATH, fileContent);
   } catch (e) {
     console.error("[Daemon] Error syncing real providers:", e.message);
   }
@@ -188,8 +217,8 @@ function checkUsageUpdates() {
           (h) => h.id === itemId || (Math.abs(h.time - ts) < 3500 && h.client === agent)
         );
 
-        const hasClientRules = !!(clientCfg && clientCfg.rules && clientCfg.rules.length);
-        const hasProvPrompt = !!(provCfg && provCfg.prompt && provCfg.prompt.trim());
+        const hasClientRules = !!(clientCfg && clientCfg.enabled !== false && clientCfg.rules && clientCfg.rules.some((r) => r && r.enabled !== false && String(typeof r === "string" ? r : r.pattern || "").trim()));
+        const hasProvPrompt = !!(provCfg && provCfg.enabled !== false && provCfg.prompt && provCfg.prompt.trim());
 
         let status = "未触发规则 (直通)";
         if (hasClientRules && hasProvPrompt) {
@@ -201,7 +230,10 @@ function checkUsageUpdates() {
         }
 
         const cleanRules = hasClientRules
-          ? clientCfg.rules.map((r) => (typeof r === "string" ? r : r.pattern)).filter(Boolean)
+          ? clientCfg.rules
+              .filter((r) => r && r.enabled !== false && String(typeof r === "string" ? r : r.pattern || "").trim())
+              .map((r) => (typeof r === "string" ? r : r.pattern))
+              .filter(Boolean)
           : [];
         const pattern = cleanRules[0] || "";
         const injectedPrompt = hasProvPrompt ? provCfg.prompt : "";
@@ -219,7 +251,7 @@ function checkUsageUpdates() {
           timestamp: formattedTime,
           model: reqModel || row.model || "unknown",
           servedModel: row.served || row.model || "unknown",
-          provider: (provider && provider !== "group") ? provider : (groupInfo?.members?.[0] || "workbuddy"),
+          provider: (provider && provider !== "group") ? provider : (groupInfo?.members?.[0] || provider || ""),
           client: agent,
           clientStripped: hasClientRules,
           strippedRules: cleanRules,
@@ -234,7 +266,7 @@ function checkUsageUpdates() {
           // 合并已有记录，优先保留真实的 fullBefore/fullAfter
           const resolvedProv = (provider && provider !== "group")
             ? provider
-            : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (groupInfo?.members?.[0] || "workbuddy"));
+            : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (groupInfo?.members?.[0] || provider || ""));
           delete list[existingIdx].routingGroup;
           list[existingIdx] = {
             ...list[existingIdx],
@@ -317,7 +349,7 @@ function checkAppLogUpdates() {
             const gId = model.startsWith("group/") ? model.slice(6) : "deepseek-v4.1-flash";
             const gInfo = getRoutingGroupInfo(gId);
             if (item.provider === "group" || !item.provider) {
-              item.provider = gInfo?.members?.[0] || "workbuddy";
+              item.provider = gInfo?.members?.[0] || item.provider || "";
             }
           }
           delete item.routingGroup;
@@ -329,7 +361,7 @@ function checkAppLogUpdates() {
           if (existingIdx !== -1) {
             const resolvedProvider = (item.provider && item.provider !== "group")
               ? item.provider
-              : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : "workbuddy");
+              : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (gInfo?.members?.[0] || ""));
             list[existingIdx] = {
               ...list[existingIdx],
               ...item,
@@ -381,7 +413,7 @@ function syncRealClients() {
     });
 
     const content = `// real-clients.js - 本机真实检测到的 Agent 客户端 (由 Magpie agents-state 动态同步)\nwindow.REAL_CLIENTS = ${JSON.stringify(clients, null, 2)};\n`;
-    fs.writeFileSync(REAL_CLIENTS_JS_PATH, content, "utf8");
+    writeIfChanged(REAL_CLIENTS_JS_PATH, content);
   } catch (e) {
     console.error("[Daemon] Error syncing real clients:", e.message);
   }

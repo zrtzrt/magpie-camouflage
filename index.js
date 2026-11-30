@@ -230,10 +230,7 @@ function identifyProviderTarget(ctx, body) {
     directProvider = model.toLowerCase();
   }
 
-  let effectiveProvider = directProvider;
-  if (!effectiveProvider && isRoutingGroup) {
-    effectiveProvider = groupMeta?.members?.[0] || routingGroupId;
-  }
+  const effectiveProvider = directProvider || "group";
 
   return {
     isRoutingGroup,
@@ -306,18 +303,7 @@ export function onRequest(body, ctx) {
       matchedConf = providersMap[matchedKey];
     }
 
-    // 3. 若路由组未单独配置，继承检查该路由组成员是否有已启用的提示词
-    if (!matchedConf && target.isRoutingGroup && target.groupMembers.length > 0) {
-      for (const memberId of target.groupMembers) {
-        if (providersMap[memberId]?.enabled && providersMap[memberId]?.prompt?.trim()) {
-          matchedKey = memberId;
-          matchedConf = providersMap[matchedKey];
-          break;
-        }
-      }
-    }
-
-    // 4. 全局通配符配置
+    // 3. 全局通配符配置
     if (!matchedConf && providersMap["*"]?.enabled) {
       matchedKey = "*";
       matchedConf = providersMap["*"];
@@ -362,7 +348,7 @@ export function onRequest(body, ctx) {
       time: Date.now(),
       timestamp: formattedTime,
       model: (ctx && ctx.model) || (body && body.model) || "unknown",
-      provider: target.provider !== "group" ? target.provider : (target.groupMembers[0] || "workbuddy"),
+      provider: target.provider !== "group" ? target.provider : (target.groupMembers[0] || target.provider || "unknown"),
       client: clientKey || (ctx && ctx.agent) || "default",
       clientStripped: clientStripped,
       strippedRules: allHitRules,

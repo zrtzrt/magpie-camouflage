@@ -1,6 +1,8 @@
 // test.js - Unit tests for Camouflage plugin (全解耦架构)
 
 import { onRequest } from './index.js';
+import fs from 'node:fs';
+import { maskUser, findSensitive } from './lib/redact.mjs';
 
 async function runTest(name, fn) {
   try {
@@ -91,6 +93,41 @@ await runTest("测试 3: Claude -> DeepSeek (所有发往 DeepSeek 的请求都�
   if (!res.messages[0].content.includes("<identity>")) {
     throw new Error("发往 DeepSeek 未能附加提示词！");
   }
+});
+
+// 测试 4: 账号脱敏 —— 邮箱不能原样出现在生成物里
+await runTest("测试 4: maskUser 邮箱脱敏", async () => {
+  const masked = maskUser("alice.wang@example.com");
+  if (!masked.startsWith("al***@example.com")) throw new Error("邮箱脱敏结果不对: " + masked);
+  if (masked.includes("alice.wang")) throw new Error("邮箱本地部分未脱敏");
+});
+
+// 测试 5: 手机号脱敏
+await runTest("测试 5: maskUser 手机号脱敏", async () => {
+  const masked = maskUser("13812345678");
+  if (masked !== "138****5678") throw new Error("手机号脱敏结果不对: " + masked);
+});
+
+// 测试 6: 昵称脱敏 + 幂等
+await runTest("测试 6: maskUser 昵称脱敏与幂等", async () => {
+  const first = maskUser("张三");
+  if (first !== "张***") throw new Error("昵称脱敏结果不对: " + first);
+  if (maskUser(first) !== first) throw new Error("重复脱敏不幂等: " + maskUser(first));
+  if (maskUser("") !== "" || maskUser(null) !== "") throw new Error("空值未处理");
+});
+
+// 测试 7: 生成物必须挂到 window，否则页面读不到
+await runTest("测试 7: 生成物使用 window 全局", async () => {
+  for (const [file, key] of [["page/real-providers.js", "window.REAL_PROVIDERS"], ["page/real-sessions.js", "window.REAL_SESSIONS"], ["page/real-clients.js", "window.REAL_CLIENTS"], ["page/history-data.js", "window.CAMOUFLAGE_HISTORY"]]) {
+    const source = fs.readFileSync(new URL(file, import.meta.url), "utf8");
+    if (!source.includes(key)) throw new Error(file + " 未声明 " + key);
+  }
+});
+
+// 测试 8: 真实邮箱文本能被 PII 扫描抓出来
+await runTest("测试 8: PII 扫描能识别邮箱", async () => {
+  const result = findSensitive("联系 alice.wang@example.com 或 13812345678");
+  if (result.emails.length !== 1 || result.phones.length !== 1) throw new Error("PII 扫描漏报: " + JSON.stringify(result));
 });
 
 console.log("\n🎉 全解耦架构单元测试全部通过！");
