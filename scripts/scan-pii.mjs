@@ -8,6 +8,7 @@ const target = path.resolve(process.argv[2] || ".");
 const SKIP = new Set([".git", "node_modules", ".pack-backup", "page/data"]);
 const TEXT_EXT = /\.(mjs|cjs|js|json|md|yml|yaml|html|css|txt)$/i;
 // package.json 的 author 是作者公开联系方式；test.js 内是故意构造的样例数据。
+// 按文件名匹配：扫描 tarball 时路径是 package/package.json。
 const ALLOW_FILES = new Set(["package.json", "test.js"]);
 
 function walk(dir, out) {
@@ -24,7 +25,7 @@ walk(target, files);
 const findings = [];
 for (const file of files) {
   const rel = path.relative(target, file);
-  if (ALLOW_FILES.has(rel)) continue;
+  if (ALLOW_FILES.has(path.basename(rel))) continue;
   const result = findSensitive(fs.readFileSync(file, "utf8"));
   if (result.total > 0) findings.push({ file: rel, ...result });
 }
