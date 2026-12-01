@@ -43,9 +43,30 @@
     }
   ];
 
+  function mergeSessions(realList, builtinList) {
+    const merged = [];
+    const seenIds = new Set();
+    const seenAgents = new Set();
+    const append = (list, dedupByAgent) => {
+      for (const s of (Array.isArray(list) ? list : [])) {
+        if (!s) continue;
+        const id = s.id ? String(s.id) : "";
+        const agent = s.agent ? String(s.agent).toLowerCase() : "";
+        if (id && seenIds.has(id)) continue;
+        if (dedupByAgent && agent && seenAgents.has(agent)) continue;
+        if (id) seenIds.add(id);
+        if (agent) seenAgents.add(agent);
+        merged.push(s);
+      }
+    };
+    append(realList, false);
+    append(builtinList, true);
+    return merged;
+  }
+
   let providersList = (window.REAL_PROVIDERS && window.REAL_PROVIDERS.length) ? [...window.REAL_PROVIDERS] : [];
   let clientsList = (window.REAL_CLIENTS && window.REAL_CLIENTS.length) ? [...window.REAL_CLIENTS] : [...DEFAULT_CLIENTS];
-  let sessionsList = (window.REAL_SESSIONS && window.REAL_SESSIONS.length) ? [...window.REAL_SESSIONS] : [];
+  let sessionsList = mergeSessions(window.REAL_SESSIONS, window.BUILTIN_SESSIONS);
   let historyList = (window.CAMOUFLAGE_HISTORY && window.CAMOUFLAGE_HISTORY.length) ? [...window.CAMOUFLAGE_HISTORY] : [];
 
   function renderIcon(key, fallbackIcon) {

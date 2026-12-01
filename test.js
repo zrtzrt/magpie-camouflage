@@ -120,7 +120,7 @@ await runTest("测试 6: maskUser 昵称脱敏与幂等", async () => {
 
 // 测试 7: 生成物必须挂到 window，否则页面读不到
 await runTest("测试 7: 生成物使用 window 全局", async () => {
-  for (const [file, key] of [["page/real-providers.js", "window.REAL_PROVIDERS"], ["page/real-sessions.js", "window.REAL_SESSIONS"], ["page/real-clients.js", "window.REAL_CLIENTS"], ["page/history-data.js", "window.CAMOUFLAGE_HISTORY"]]) {
+  for (const [file, key] of [["page/real-providers.js", "window.REAL_PROVIDERS"], ["page/real-sessions.js", "window.REAL_SESSIONS"], ["page/builtin-sessions.js", "window.BUILTIN_SESSIONS"], ["page/real-clients.js", "window.REAL_CLIENTS"], ["page/history-data.js", "window.CAMOUFLAGE_HISTORY"]]) {
     const source = fs.readFileSync(new URL(file, import.meta.url), "utf8");
     if (!source.includes(key)) throw new Error(file + " 未声明 " + key);
   }
@@ -440,6 +440,91 @@ await runTest("测试 15: 直接启动 daemon 会自动回填存量 app.log，�
   }
   if (!stdout.includes("启动回填 app.log")) {
     throw new Error("daemon 启动未打印回填日志: " + stdout.trim());
+  }
+});
+
+
+// 测试 16: app.log 里一条记录分两次写入时，不能被当成坏 JSON 丢掉
+await runTest("测试 16: app.log 半行在下一 tick 能拼接解析", async () => {
+  const { spawn } = await import("node:child_process");
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-split-");
+  const appLog = path.join(tmp, "app.log");
+  fs.writeFileSync(appLog, "");
+  const env = baseEnv(home, {
+    MAGPIE_BIN: path.join(tmp, "missing-magpie"),
+    MAGPIE_LOG_PATH: appLog
+  });
+  const child = spawn(process.execPath, [path.join(pkg, "daemon.mjs")], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const historyPath = path.join(pkg, "page/history-data.js");
+  const record = {
+    id: "req-split-1",
+    time: 1796000700000,
+    timestamp: "2026-12-01 11:00:00",
+    client: "dsh",
+    provider: "deepseek",
+    status: "split 记录"
+  };
+  const line = "2026/12/01 11:00:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:" + JSON.stringify(record) + "\n";
+  const cut = Math.floor(line.length / 2);
+  let ids = null;
+  try {
+    // 等 daemon 完成启动回填（此时 app.log 为空）
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.appendFileSync(appLog, line.slice(0, cut));
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    fs.appendFileSync(appLog, line.slice(cut));
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(historyPath)) {
+        try {
+          const source = fs.readFileSync(historyPath, "utf8");
+          const m = source.match(/window\.CAMOUFLAGE_HISTORY\s*=\s*(\[[\s\S]*\]);/);
+          if (m) {
+            ids = JSON.parse(m[1]).map((x) => x.id);
+            if (ids.includes("req-split-1")) break;
+          }
+        } catch (e) { /* 文件仍在写入 */ }
+      }
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+  if (!ids || !ids.includes("req-split-1")) {
+    throw new Error("半行记录未被拼接解析，得到: " + JSON.stringify(ids) + " | stderr=" + stderr.trim());
+  }
+  if (stderr.includes("Unterminated string")) {
+    throw new Error("仍出现 Unterminated string: " + stderr.trim());
+  }
+});
+
+
+// 测试 17: 内置参考会话模板存在且可被普通 script 加载，HTML 加载顺序正确
+await runTest("测试 17: page/builtin-sessions.js 导出非空 window.BUILTIN_SESSIONS", async () => {
+  const vm = await import("node:vm");
+  const source = fs.readFileSync(new URL("page/builtin-sessions.js", import.meta.url), "utf8");
+  if (!source.includes("window.BUILTIN_SESSIONS")) {
+    throw new Error("page/builtin-sessions.js 未包含 window.BUILTIN_SESSIONS");
+  }
+  const context = { window: {} };
+  vm.runInNewContext(source, context);
+  const list = context.window.BUILTIN_SESSIONS;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error("window.BUILTIN_SESSIONS 必须是非空数组");
+  }
+  const html = fs.readFileSync(new URL("page/index.html", import.meta.url), "utf8");
+  const builtinIdx = html.indexOf('<script src="builtin-sessions.js"></script>');
+  const realIdx = html.indexOf('<script src="real-sessions.js"></script>');
+  if (builtinIdx === -1 || realIdx === -1 || builtinIdx > realIdx) {
+    throw new Error("page/index.html 必须在 real-sessions.js 之前加载 builtin-sessions.js");
   }
 });
 

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { maskUser } from "./lib/redact.mjs";
 
@@ -283,6 +284,72 @@ const REAL_PROVIDERS_JS_PATH = path.join(__dirname, "page/real-providers.js");
 const REAL_CLIENTS_JS_PATH = path.join(__dirname, "page/real-clients.js");
 
 const MAX_HISTORY = 50;
+const MAX_DIFF_BYTES = 8 * 1024 * 1024;
+
+function createTailState(filePath) {
+  let offset = 0;
+  let ino = 0;
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      const stat = fs.statSync(filePath);
+      offset = stat.size;
+      ino = stat.ino || 0;
+    }
+  } catch (e) {}
+  return { offset, ino, tailRest: "", decoder: new StringDecoder("utf8") };
+}
+
+function resetTailState(state, offset = 0, ino = 0) {
+  state.offset = offset;
+  state.ino = ino;
+  state.tailRest = "";
+  state.decoder = new StringDecoder("utf8");
+}
+
+/**
+ * 增量读取追加日志，保留未以换行结尾的半行到下一次 tick，单次最多读取 8MB。
+ * 文件被截断、轮转或移除时自动重置偏移与半行缓存。
+ */
+function readIncrementalLines(filePath, state) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    resetTailState(state, 0, 0);
+    return "";
+  }
+  const stat = fs.statSync(filePath);
+  const currentIno = stat.ino || 0;
+  const rotated = Boolean(state.ino && currentIno && currentIno !== state.ino);
+  if (stat.size < state.offset || rotated) {
+    resetTailState(state, 0, currentIno);
+  } else {
+    state.ino = currentIno;
+  }
+  if (stat.size <= state.offset) return "";
+
+  const diffSize = Math.min(stat.size - state.offset, MAX_DIFF_BYTES);
+  const buffer = Buffer.alloc(diffSize);
+  let got = 0;
+  const fd = fs.openSync(filePath, "r");
+  try {
+    while (got < diffSize) {
+      const n = fs.readSync(fd, buffer, got, diffSize - got, state.offset + got);
+      if (n <= 0) break;
+      got += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (got <= 0) return "";
+  state.offset += got;
+
+  const chunk = state.tailRest + state.decoder.write(buffer.subarray(0, got));
+  const cut = chunk.lastIndexOf("\n");
+  if (cut < 0) {
+    state.tailRest = chunk;
+    return "";
+  }
+  state.tailRest = chunk.slice(cut + 1);
+  return chunk.slice(0, cut + 1);
+}
 
 // 生成物每 30 秒重写一次；内容没变就不落盘，避免工作区永远处于脏状态。
 function writeIfChanged(filePath, content) {
@@ -424,30 +491,15 @@ function syncRealProviders() {
 }
 
 // 检查 usage.jsonl 增量更新
-let usageLastSize = 0;
-try {
-  if (fs.existsSync(USAGE_JSONL_PATH)) {
-    usageLastSize = fs.statSync(USAGE_JSONL_PATH).size;
-  }
-} catch (e) {}
+const usageTailState = createTailState(USAGE_JSONL_PATH);
 
 function checkUsageUpdates() {
   try {
-    if (!fs.existsSync(USAGE_JSONL_PATH)) return;
-    const stat = fs.statSync(USAGE_JSONL_PATH);
-    if (stat.size <= usageLastSize) {
-      if (stat.size < usageLastSize) usageLastSize = stat.size;
-      return;
-    }
+    const complete = readIncrementalLines(USAGE_JSONL_PATH, usageTailState);
+    if (!complete) return;
 
-    const diffSize = stat.size - usageLastSize;
-    const fd = fs.openSync(USAGE_JSONL_PATH, "r");
-    const buffer = Buffer.alloc(diffSize);
-    fs.readSync(fd, buffer, 0, diffSize, usageLastSize);
-    fs.closeSync(fd);
-    usageLastSize = stat.size;
-
-    const lines = buffer.toString("utf8").split("\n").filter(Boolean);
+    const lines = complete.split("\n").filter(Boolean);
+    if (!lines.length) return;
     const opts = readPluginOptions();
     const providers = opts.providers || {};
     const clients = opts.clients || {};
@@ -556,12 +608,7 @@ function checkUsageUpdates() {
 }
 
 // 检查 app.log 中的 [CAMOUFLAGE_RECORD]
-let logLastSize = 0;
-try {
-  if (fs.existsSync(APP_LOG_PATH)) {
-    logLastSize = fs.statSync(APP_LOG_PATH).size;
-  }
-} catch (e) {}
+const logTailState = createTailState(APP_LOG_PATH);
 
 /** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回解析到的记录条数。 */
 function ingestLogText(text, list) {
@@ -632,22 +679,11 @@ function ingestLogText(text, list) {
 function checkAppLogUpdates() {
   try {
     reportAppLogStatus();
-    if (!fs.existsSync(APP_LOG_PATH)) return;
-    const stat = fs.statSync(APP_LOG_PATH);
-    if (stat.size <= logLastSize) {
-      if (stat.size < logLastSize) logLastSize = stat.size;
-      return;
-    }
-
-    const diffSize = stat.size - logLastSize;
-    const fd = fs.openSync(APP_LOG_PATH, "r");
-    const buffer = Buffer.alloc(diffSize);
-    fs.readSync(fd, buffer, 0, diffSize, logLastSize);
-    fs.closeSync(fd);
-    logLastSize = stat.size;
+    const complete = readIncrementalLines(APP_LOG_PATH, logTailState);
+    if (!complete) return;
 
     const list = loadHistoryList();
-    if (ingestLogText(buffer.toString("utf8"), list) > 0) {
+    if (ingestLogText(complete, list) > 0) {
       saveHistoryList(list);
     }
   } catch (e) {
@@ -658,17 +694,28 @@ function checkAppLogUpdates() {
 /** 一次性回填：扫描整个 app.log（最多 32MB 尾部），把已有记录全部导入历史。 */
 export function syncHistoryOnce() {
   try {
-    if (!fs.existsSync(APP_LOG_PATH)) return { updated: false, records: 0 };
+    if (!fs.existsSync(APP_LOG_PATH)) {
+      resetTailState(logTailState, 0);
+      return { updated: false, records: 0 };
+    }
     const stat = fs.statSync(APP_LOG_PATH);
     const MAX_SCAN_BYTES = 32 * 1024 * 1024;
     const start = Math.max(0, stat.size - MAX_SCAN_BYTES);
-    const fd = fs.openSync(APP_LOG_PATH, "r");
     const buffer = Buffer.alloc(stat.size - start);
-    fs.readSync(fd, buffer, 0, buffer.length, start);
-    fs.closeSync(fd);
-    logLastSize = stat.size;
+    let got = 0;
+    const fd = fs.openSync(APP_LOG_PATH, "r");
+    try {
+      while (got < buffer.length) {
+        const n = fs.readSync(fd, buffer, got, buffer.length - got, start + got);
+        if (n <= 0) break;
+        got += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    resetTailState(logTailState, start + got, stat.ino || 0);
 
-    let text = buffer.toString("utf8");
+    let text = buffer.subarray(0, got).toString("utf8");
     // 从文件中间开始时，丢掉被截断的第一行，避免半条 JSON 报错。
     if (start > 0 && text.includes("\n")) text = text.slice(text.indexOf("\n") + 1);
 
