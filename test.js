@@ -170,4 +170,42 @@ await runTest("测试 10: 中间件模块图不含裸模块导入", async () => 
   }
 });
 
+// 测试 11: 回归 issue #1 后续 —— sync-once 只同步 providers/clients 不解析 app.log，
+// 用户跑完 `node scripts/sync-once.mjs` 仍看不到历史记录。syncOnce 必须回填历史。
+await runTest("测试 11: syncOnce 会从 app.log 回填历史记录", async () => {
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const { execFileSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "camouflage-sync-"));
+  const home = path.join(tmp, "home");
+  const pkg = path.join(tmp, "pkg");
+  fs.mkdirSync(path.join(home, "Library/Logs/magpie"), { recursive: true });
+  fs.mkdirSync(path.join(pkg, "page"), { recursive: true });
+  fs.mkdirSync(path.join(pkg, "lib"), { recursive: true });
+  fs.copyFileSync(fileURLToPath(new URL("./daemon.mjs", import.meta.url)), path.join(pkg, "daemon.mjs"));
+  fs.copyFileSync(fileURLToPath(new URL("./lib/redact.mjs", import.meta.url)), path.join(pkg, "lib/redact.mjs"));
+  const records = [
+    { id: "req-test-1", time: 1796000000000, timestamp: "2026-12-01 10:00:00", client: "dsh", provider: "deepseek", status: "旧记录" },
+    { id: "req-test-2", time: 1796000100000, timestamp: "2026-12-01 10:01:40", client: "dsh", provider: "deepseek", status: "新记录" }
+  ];
+  fs.writeFileSync(path.join(home, "Library/Logs/magpie/app.log"), records
+    .map((r) => `2026/12/01 10:00:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify(r)}`)
+    .join("\n") + "\n");
+  execFileSync(process.execPath, ["--input-type=module", "-e",
+    `import(${JSON.stringify(pathToFileURL(path.join(pkg, "daemon.mjs")).href)}).then((m) => m.syncOnce())`],
+    { env: { ...process.env, HOME: home }, stdio: "pipe" });
+  const out = fs.readFileSync(path.join(pkg, "page/history-data.js"), "utf8");
+  const m = out.match(/window\.CAMOUFLAGE_HISTORY\s*=\s*(\[[\s\S]*\]);/);
+  if (!m) throw new Error("syncOnce 未生成 history-data.js");
+  const list = JSON.parse(m[1]);
+  const ids = list.map((x) => x.id);
+  if (!ids.includes("req-test-1") || !ids.includes("req-test-2")) {
+    throw new Error("syncOnce 未回填 app.log 里的历史记录，得到: " + JSON.stringify(ids));
+  }
+  if (ids.indexOf("req-test-2") > ids.indexOf("req-test-1")) {
+    throw new Error("历史记录未按时间倒序（新的应在前）");
+  }
+});
+
 console.log("\n🎉 全解耦架构单元测试全部通过！");

@@ -299,6 +299,72 @@ try {
   }
 } catch (e) {}
 
+/** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回是否有更新。 */
+function ingestLogText(text, list) {
+  let updated = false;
+
+  for (const line of text.split("\n")) {
+    const idx = line.indexOf("[CAMOUFLAGE_RECORD]:");
+    if (idx === -1) continue;
+    const jsonStr = line.slice(idx + "[CAMOUFLAGE_RECORD]:".length).trim();
+    try {
+      const item = JSON.parse(jsonStr);
+
+      // 规范化 strippedRules 为纯字符串数组
+      if (Array.isArray(item.strippedRules)) {
+        item.strippedRules = item.strippedRules
+          .map((r) => (typeof r === "string" ? r : r.pattern || r.rule || JSON.stringify(r)))
+          .filter(Boolean);
+      }
+
+      // 规范化 injectedInfo
+      if (item.providerInjected && item.injectedInfo) {
+        const c = item.injectedInfo.chars || item.injectedInfo.length || 0;
+        item.injectedInfo.chars = c;
+        item.injectedInfo.length = c;
+      } else {
+        item.injectedInfo = null;
+        item.providerInjected = false;
+      }
+
+      // 解析路由组 -> 转换为真实供应商，彻底不显示路由组
+      const model = item.model || "";
+      let gInfo = null;
+      if (model.startsWith("group/") || item.provider === "group") {
+        const gId = model.startsWith("group/") ? model.slice(6) : "deepseek-v4.1-flash";
+        gInfo = getRoutingGroupInfo(gId);
+        if (item.provider === "group" || !item.provider) {
+          item.provider = gInfo?.members?.[0] || item.provider || "";
+        }
+      }
+      delete item.routingGroup;
+
+      const existingIdx = list.findIndex(
+        (h) => h.id === item.id || (Math.abs(h.time - item.time) < 3500 && h.client === item.client)
+      );
+
+      if (existingIdx !== -1) {
+        const resolvedProvider = (item.provider && item.provider !== "group")
+          ? item.provider
+          : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (gInfo?.members?.[0] || ""));
+        list[existingIdx] = {
+          ...list[existingIdx],
+          ...item,
+          provider: resolvedProvider
+        };
+        delete list[existingIdx].routingGroup;
+      } else {
+        list.unshift(item);
+      }
+      updated = true;
+    } catch (e) {
+      console.error("[Daemon] Failed to parse CAMOUFLAGE_RECORD:", e.message);
+    }
+  }
+
+  return updated;
+}
+
 function checkAppLogUpdates() {
   try {
     if (!fs.existsSync(APP_LOG_PATH)) return;
@@ -315,74 +381,39 @@ function checkAppLogUpdates() {
     fs.closeSync(fd);
     logLastSize = stat.size;
 
-    const lines = buffer.toString("utf8").split("\n");
-    let list = loadHistoryList();
-    let updated = false;
-
-    for (const line of lines) {
-      const idx = line.indexOf("[CAMOUFLAGE_RECORD]:");
-      if (idx !== -1) {
-        const jsonStr = line.slice(idx + "[CAMOUFLAGE_RECORD]:".length).trim();
-        try {
-          const item = JSON.parse(jsonStr);
-
-          // 规范化 strippedRules 为纯字符串数组
-          if (Array.isArray(item.strippedRules)) {
-            item.strippedRules = item.strippedRules
-              .map((r) => (typeof r === "string" ? r : r.pattern || r.rule || JSON.stringify(r)))
-              .filter(Boolean);
-          }
-
-          // 规范化 injectedInfo
-          if (item.providerInjected && item.injectedInfo) {
-            const c = item.injectedInfo.chars || item.injectedInfo.length || 0;
-            item.injectedInfo.chars = c;
-            item.injectedInfo.length = c;
-          } else {
-            item.injectedInfo = null;
-            item.providerInjected = false;
-          }
-
-          // 解析路由组 -> 转换为真实供应商，彻底不显示路由组
-          const model = item.model || "";
-          if (model.startsWith("group/") || item.provider === "group") {
-            const gId = model.startsWith("group/") ? model.slice(6) : "deepseek-v4.1-flash";
-            const gInfo = getRoutingGroupInfo(gId);
-            if (item.provider === "group" || !item.provider) {
-              item.provider = gInfo?.members?.[0] || item.provider || "";
-            }
-          }
-          delete item.routingGroup;
-
-          const existingIdx = list.findIndex(
-            (h) => h.id === item.id || (Math.abs(h.time - item.time) < 3500 && h.client === item.client)
-          );
-
-          if (existingIdx !== -1) {
-            const resolvedProvider = (item.provider && item.provider !== "group")
-              ? item.provider
-              : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (gInfo?.members?.[0] || ""));
-            list[existingIdx] = {
-              ...list[existingIdx],
-              ...item,
-              provider: resolvedProvider
-            };
-            delete list[existingIdx].routingGroup;
-          } else {
-            list.unshift(item);
-          }
-          updated = true;
-        } catch (e) {
-          console.error("[Daemon] Failed to parse CAMOUFLAGE_RECORD:", e.message);
-        }
-      }
-    }
-
-    if (updated) {
+    const list = loadHistoryList();
+    if (ingestLogText(buffer.toString("utf8"), list)) {
       saveHistoryList(list);
     }
   } catch (e) {
     console.error("[Daemon] checkAppLogUpdates error:", e.message);
+  }
+}
+
+/** 一次性回填：扫描整个 app.log（最多 32MB 尾部），把已有记录全部导入历史。 */
+export function syncHistoryOnce() {
+  try {
+    if (!fs.existsSync(APP_LOG_PATH)) return false;
+    const stat = fs.statSync(APP_LOG_PATH);
+    const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+    const start = Math.max(0, stat.size - MAX_SCAN_BYTES);
+    const fd = fs.openSync(APP_LOG_PATH, "r");
+    const buffer = Buffer.alloc(stat.size - start);
+    fs.readSync(fd, buffer, 0, buffer.length, start);
+    fs.closeSync(fd);
+    logLastSize = stat.size;
+
+    let text = buffer.toString("utf8");
+    // 从文件中间开始时，丢掉被截断的第一行，避免半条 JSON 报错。
+    if (start > 0 && text.includes("\n")) text = text.slice(text.indexOf("\n") + 1);
+
+    const list = loadHistoryList();
+    if (!ingestLogText(text, list)) return false;
+    saveHistoryList(list);
+    return true;
+  } catch (e) {
+    console.error("[Daemon] syncHistoryOnce error:", e.message);
+    return false;
   }
 }
 
@@ -422,6 +453,7 @@ function syncRealClients() {
 // 导出一次性同步入口：postinstall / 手动 sync 复用同一份生成逻辑，
 // 避免出现「打包一份、运行另一份」的双实现。
 export function syncOnce() {
+  syncHistoryOnce();
   syncRealProviders();
   syncRealClients();
 }
