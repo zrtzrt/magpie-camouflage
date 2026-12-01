@@ -378,4 +378,69 @@ await runTest("测试 14: host.cjs 导出 server 且 disable 模式不拉起 dae
   }
 });
 
+// 测试 15: 直接启动 daemon 会自动回填存量 app.log，无需先跑 syncOnce
+await runTest("测试 15: 直接启动 daemon 会自动回填存量 app.log，无需 syncOnce", async () => {
+  const { spawn } = await import("node:child_process");
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-daemon-");
+  const appLog = path.join(tmp, "app.log");
+  const records = [
+    { id: "req-daemon-1", time: 1796000500000, timestamp: "2026-12-01 10:30:00", client: "dsh", provider: "deepseek", status: "存量记录 1" },
+    { id: "req-daemon-2", time: 1796000600000, timestamp: "2026-12-01 10:31:40", client: "dsh", provider: "deepseek", status: "存量记录 2" }
+  ];
+  fs.writeFileSync(appLog, records
+    .map((r) => `2026/12/01 10:30:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify(r)}`)
+    .join("\n") + "\n");
+  const env = baseEnv(home, {
+    MAGPIE_BIN: path.join(tmp, "missing-magpie"),
+    MAGPIE_LOG_PATH: appLog
+  });
+  const child = spawn(process.execPath, [path.join(pkg, "daemon.mjs")], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+
+  const historyPath = path.join(pkg, "page/history-data.js");
+  const deadline = Date.now() + 15000;
+  let ids = null;
+  try {
+    while (Date.now() < deadline) {
+      if (fs.existsSync(historyPath)) {
+        try {
+          const source = fs.readFileSync(historyPath, "utf8");
+          const m = source.match(/window\.CAMOUFLAGE_HISTORY\s*=\s*(\[[\s\S]*\]);/);
+          if (m) {
+            ids = JSON.parse(m[1]).map((x) => x.id);
+            if (ids.includes("req-daemon-1") && ids.includes("req-daemon-2")) break;
+          }
+        } catch (e) { /* 文件仍在写入，下一轮再读 */ }
+      }
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch (e) {}
+    }
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+
+  if (!ids || !ids.includes("req-daemon-1") || !ids.includes("req-daemon-2")) {
+    throw new Error("daemon 启动未自动回填存量 app.log，得到: " + JSON.stringify(ids) + " | stdout=" + stdout.trim() + " | stderr=" + stderr.trim());
+  }
+  if (!stdout.includes("启动回填 app.log")) {
+    throw new Error("daemon 启动未打印回填日志: " + stdout.trim());
+  }
+});
+
 console.log("\n🎉 全解耦架构单元测试全部通过！");

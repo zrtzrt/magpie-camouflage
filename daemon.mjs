@@ -683,6 +683,23 @@ export function syncHistoryOnce() {
   }
 }
 
+/**
+ * 启动回填：把 app.log 里的存量 [CAMOUFLAGE_RECORD] 一次性导入历史，并输出可诊断日志。
+ * syncHistoryOnce 会把 logLastSize 推到文件 EOF，之后 checkAppLogUpdates 只消费新增内容。
+ */
+export function syncStartup() {
+  const exists = !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH);
+  const result = syncHistoryOnce();
+  if (!exists) {
+    console.warn("[Daemon] 启动回填 app.log：未找到日志文件 " + (APP_LOG_PATH || "(路径未解析到)") + "，跳过历史回填");
+  } else if (!result.records) {
+    console.log("[Daemon] 启动回填 app.log：0 条记录 (" + APP_LOG_PATH + ")");
+  } else {
+    console.log("[Daemon] 启动回填 app.log：" + result.records + " 条记录 (" + APP_LOG_PATH + ")");
+  }
+  return result;
+}
+
 function syncRealClients() {
   try {
     if (!fs.existsSync(AGENTS_STATE_PATH)) return;
@@ -732,6 +749,8 @@ export function syncOnce() {
 function startDaemon() {
   console.log("[Daemon] Magpie Camouflage History Sync Daemon Started");
   reportAppLogStatus();
+  // 先回填存量历史（同时把 logLastSize 推到 EOF），后续 1.5s 轮询只读新增，避免重复消费。
+  syncStartup();
   syncRealProviders();
   syncRealClients();
 
@@ -750,7 +769,12 @@ function startDaemon() {
 // 被 import 时只导出函数，不启动定时器；否则任何引入都会留下常驻进程。
 const invokedDirectly = (() => {
   try {
-    return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+    if (!process.argv[1]) return false;
+    const entry = fileURLToPath(import.meta.url);
+    const argvPath = path.resolve(process.argv[1]);
+    if (argvPath === entry) return true;
+    // macOS 的 /tmp、/var 等是符号链接：按真实路径再比较一次，避免直接启动被误判成 import。
+    return fs.realpathSync(argvPath) === fs.realpathSync(entry);
   } catch (_) {
     return false;
   }
