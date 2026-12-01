@@ -147,7 +147,8 @@ await runTest("测试 10: 中间件模块图不含裸模块导入", async () => 
   const root = new URL("./", import.meta.url);
   const seen = new Set();
   const queue = [new URL("index.js", root)];
-  const specRe = /(?:from|require\(|import\()\s*["']([^"']+)["']/g;
+  // 覆盖三种形态：具名/命名空间导入、纯副作用导入 import "x"、动态 import("x")、require("x")
+  const specRe = /(?:^|[^\w$.])(?:import|export)\s*(?:[^;'"]*?\bfrom\s*)?["']([^"']+)["']|require\s*\(\s*["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']/g;
   while (queue.length) {
     const url = queue.shift();
     if (seen.has(url.href)) continue;
@@ -156,7 +157,7 @@ await runTest("测试 10: 中间件模块图不含裸模块导入", async () => 
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "");
     for (const m of source.matchAll(specRe)) {
-      const spec = m[1];
+      const spec = m[1] || m[2] || m[3];
       const name = decodeURIComponent(url.pathname.split("/").pop());
       if (!spec.startsWith("./") && !spec.startsWith("../")) {
         throw new Error(`${name} 导入了裸模块 "${spec}"：magpie 中间件只允许相对导入插件目录内的文件`);
