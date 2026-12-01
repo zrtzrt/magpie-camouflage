@@ -1,9 +1,7 @@
 // test.js - Unit tests for Camouflage plugin (全解耦架构)
 
-// 测试环境禁止 index.js 在 import 时拉起本机同步子进程：
-// 否则每次跑测试都会改写 page/real-providers.js，并留下后台进程。
-process.env.CAMOUFLAGE_NO_AUTOSYNC = '1';
-
+// index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
+// （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
 const { onRequest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
@@ -128,8 +126,8 @@ await runTest("测试 7: 生成物使用 window 全局", async () => {
   }
 });
 
-// 测试 8: 加载插件不应触发自动同步（测试环境已禁用）
-await runTest("测试 8: CAMOUFLAGE_NO_AUTOSYNC 生效", async () => {
+// 测试 8: 加载插件不应改写任何生成物（中间件在沙箱里，本来也写不了文件）
+await runTest("测试 8: 加载 index.js 不改写生成物", async () => {
   const before = fs.readFileSync(new URL("page/real-providers.js", import.meta.url), "utf8");
   await import("./index.js");
   const after = fs.readFileSync(new URL("page/real-providers.js", import.meta.url), "utf8");
@@ -140,6 +138,35 @@ await runTest("测试 8: CAMOUFLAGE_NO_AUTOSYNC 生效", async () => {
 await runTest("测试 9: PII 扫描能识别邮箱", async () => {
   const result = findSensitive("联系 alice.wang@example.com 或 13812345678");
   if (result.emails.length !== 1 || result.phones.length !== 1) throw new Error("PII 扫描漏报: " + JSON.stringify(result));
+});
+
+// 测试 10: 回归 issue #1 —— 中间件模块图里出现裸模块会让整个中间件加载失败
+// magpie internal/jsmod/jsmod.go:31-33：非 "./" / "../" 开头的 specifier 直接报错
+//   "...": a middleware imports only files beside it; bundle packages into it
+await runTest("测试 10: 中间件模块图不含裸模块导入", async () => {
+  const root = new URL("./", import.meta.url);
+  const seen = new Set();
+  const queue = [new URL("index.js", root)];
+  const specRe = /(?:from|require\(|import\()\s*["']([^"']+)["']/g;
+  while (queue.length) {
+    const url = queue.shift();
+    if (seen.has(url.href)) continue;
+    seen.add(url.href);
+    const source = fs.readFileSync(url, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    for (const m of source.matchAll(specRe)) {
+      const spec = m[1];
+      const name = decodeURIComponent(url.pathname.split("/").pop());
+      if (!spec.startsWith("./") && !spec.startsWith("../")) {
+        throw new Error(`${name} 导入了裸模块 "${spec}"：magpie 中间件只允许相对导入插件目录内的文件`);
+      }
+      const target = new URL(spec, url);
+      if (!target.href.startsWith(root.href)) throw new Error(`${name} 的导入 "${spec}" 跑到插件目录外了`);
+      if (!fs.existsSync(target)) throw new Error(`${name} 的导入 "${spec}" 对应的文件不存在`);
+      queue.push(target);
+    }
+  }
 });
 
 console.log("\n🎉 全解耦架构单元测试全部通过！");

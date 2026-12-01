@@ -1,69 +1,13 @@
 // index.js - Magpie Gateway Middleware: 提示词伪装与替换历史记录 (全解耦架构)
-
-import fs from "node:fs";
-import path from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
-
-const MAX_HISTORY = 50;
-const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PROVIDERS_FILE = path.join(PLUGIN_DIR, "page", "real-providers.js");
-const SYNC_LOCK = path.join(PLUGIN_DIR, "page", ".sync.lock");
-
-// npm 包里 page/real-*.js 是空占位（真实账号数据不进发布物），
-// 所以首次加载时必须在本机重新生成一次，否则页面是空的。
-// 注意：bun install 不执行 postinstall（实测），不能只靠安装钩子。
-function needsLocalData() {
-  try {
-    const source = fs.readFileSync(PROVIDERS_FILE, "utf8");
-    const match = source.match(/window\.REAL_PROVIDERS\s*=\s*(\[[\s\S]*\]);/);
-    if (!match) return true;
-    return JSON.parse(match[1]).length === 0;
-  } catch (_) {
-    return false;
-  }
-}
-
-function syncLockIsFresh() {
-  try {
-    const stat = fs.statSync(SYNC_LOCK);
-    return Date.now() - stat.mtimeMs < 5 * 60 * 1000;
-  } catch (_) {
-    return false;
-  }
-}
-
-function ensureLocalData() {
-  if (process.env.CAMOUFLAGE_NO_AUTOSYNC === "1") return;
-  if (!needsLocalData() || syncLockIsFresh()) return;
-  try {
-    fs.mkdirSync(path.dirname(SYNC_LOCK), { recursive: true });
-    fs.writeFileSync(SYNC_LOCK, String(Date.now()));
-    const script = path.join(PLUGIN_DIR, "scripts", "sync-once.mjs");
-    // bun 需要 `run` 子命令，node 直接传脚本路径。
-    const args = process.versions && process.versions.bun ? ["run", script] : [script];
-    // 子进程失败时必须留证据：页面插件没有终端，静默失败会表现为「数据一直是空的」。
-    let logFd = "ignore";
-    try {
-      logFd = fs.openSync(path.join(PLUGIN_DIR, "page", ".sync.log"), "a");
-    } catch (_) {
-      logFd = "ignore";
-    }
-    const child = spawn(process.execPath, args, {
-      cwd: PLUGIN_DIR,
-      detached: true,
-      stdio: ["ignore", logFd, logFd]
-    });
-    child.on("error", (error) => {
-      try { fs.appendFileSync(path.join(PLUGIN_DIR, "page", ".sync.log"), "spawn error: " + error.message + "\n"); } catch (_) {}
-    });
-    child.unref();
-  } catch (_) {
-    // 生成失败不能影响网关请求处理，页面会显示空列表。
-  }
-}
-
-ensureLocalData();
+//
+// ⚠️ 本文件（以及它导入的每个文件）都运行在 magpie 的受限中间件沙箱里，不得出现任何裸模块导入。
+// 依据 magpie 源码：
+//   internal/jsmod/jsmod.go:31-33 —— 非 "./" / "../" 开头的 specifier 一律报错：
+//     "...": a middleware imports only files beside it; bundle packages into it
+//   internal/middleware/middleware.go:174-182 —— 中间件连同它导入的文件一起编译，插件目录里没有 node_modules。
+//   internal/middleware/middleware.go:229-242 —— 运行时只注入 console，没有 require/process/fs/fetch。
+// 所以 node:fs / node:path / node:child_process / node:url 之类的导入会让整个中间件加载失败（issue #1）。
+// 需要读写本机文件的逻辑一律放在 middleware 之外：scripts/sync-once.mjs、daemon.mjs。
 
 /**
  * 记录一次网关替换调用历史
