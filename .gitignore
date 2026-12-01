@@ -9,3 +9,4 @@ page/crop*.png
 .pack-backup/
 page/.sync.lock
 page/.sync.log
+page/data/

@@ -66,6 +66,30 @@ magpie plugin add magpie-camouflage
 
 ---
 
+## 🔐 Local Data & Privacy
+
+Provider/account/session data shown in the panel is generated **locally** and is never published with the npm package:
+
+- `page/real-*.js` in the published package are empty placeholders; real accounts are masked before writing (`ab***@example.com`, `138****8000`, `张***`).
+- Generate local data once with `node scripts/sync-once.mjs` (also runs via `postinstall`; `magpie plugin add` installs with `--ignore-scripts`, so run it manually once). Since v1.0.8, `sync-once` also backfills existing `[CAMOUFLAGE_RECORD]` entries from `app.log` into the history panel; since v1.0.9 the plugin's `main: host.cjs` starts and supervises `daemon.mjs` automatically when the plugin page opens, so no manual daemon is needed (set `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1` to disable it).
+- The middleware (`index.js`) runs inside Magpie's sandbox without `fs`/`process`, and may not import `node:` built-ins, so generation happens outside the middleware.
+
+### 📍 Automatic Magpie Path Detection (Including Containers)
+
+History content comes only from `[CAMOUFLAGE_RECORD]` lines in Magpie's `app.log` (`usage.jsonl` contains request metadata only and cannot replace it). `daemon.mjs` and `scripts/sync-once.mjs` resolve paths in this order:
+
+1. **Environment overrides (highest priority)**: `MAGPIE_LOG_PATH` (full path to `app.log`), `MAGPIE_CONFIG_DIR`, `MAGPIE_CACHE_DIR`; `MAGPIE_BIN` can point to the magpie executable.
+2. **Magpie CLI**: `magpie log --path` for the log path, and the `files:` / `cache:` lines of `magpie data` for the config and cache folders.
+3. **Magpie appdir fallback**: config is `$XDG_CONFIG_HOME/magpie` (absolute only) else `~/.config/magpie`; cache is `$XDG_CACHE_HOME/magpie` (absolute only) else `~/.cache/magpie`. Logs are `~/Library/Logs/magpie` on macOS, `$XDG_STATE_HOME/magpie` (absolute only) else `~/.local/state/magpie` on Linux, and `%LOCALAPPDATA%\magpie\logs` on Windows.
+
+Container/non-macOS notes: the image may not have `$HOME/Library/Logs/magpie`, and a manually created `app.log` may be empty. Run `magpie log --path` inside the container to confirm the real path; if Magpie is not on PATH, set `MAGPIE_BIN=/path/to/magpie` or `MAGPIE_LOG_PATH=/path/to/app.log` directly. When no override or CLI is available, candidates that actually contain `[CAMOUFLAGE_RECORD]` are preferred over files that merely exist. `node scripts/sync-once.mjs` prints the resolved result, for example:
+
+```text
+[magpie-camouflage] app.log: /data/magpie/app.log (exists=yes, records=12)
+```
+
+---
+
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).

@@ -1,18 +1,282 @@
 // daemon.mjs - 实时同步 Magpie 网关请求与历史记录
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { maskUser } from "./lib/redact.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HOME = process.env.HOME || "";
 
-const APP_LOG_PATH = path.join(HOME, "Library/Logs/magpie/app.log");
-const USAGE_JSONL_PATH = path.join(HOME, ".config/magpie/usage.jsonl");
-const PLUGINS_CONFIG_PATH = path.join(HOME, ".config/magpie/plugins.json");
-const PROVIDERS_STATE_PATH = path.join(HOME, ".cache/magpie/providers-state.json");
-const PROVIDERS_CONFIG_PATH = path.join(HOME, ".config/magpie/providers.json");
-const AGENTS_STATE_PATH = path.join(HOME, ".cache/magpie/agents-state.json");
+/**
+ * 解析用户主目录：HOME -> USERPROFILE -> os.homedir()，且必须是存在的绝对路径。
+ * 容器里的 HOME 可能缺失或指向不存在的目录，不能直接拿 process.env.HOME 拼路径。
+ */
+export function resolveHomeDir() {
+  for (const candidate of [process.env.HOME, process.env.USERPROFILE]) {
+    if (candidate && path.isAbsolute(candidate)) {
+      try {
+        if (fs.statSync(candidate).isDirectory()) return candidate;
+      } catch (e) {}
+    }
+  }
+  try {
+    const fallback = os.homedir();
+    if (fallback && path.isAbsolute(fallback)) {
+      try {
+        if (fs.statSync(fallback).isDirectory()) return fallback;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return "";
+}
+
+/** 查找 Magpie CLI：MAGPIE_BIN -> PATH 中的 magpie -> 常见安装位置。 */
+export function magpieBin() {
+  if (process.env.MAGPIE_BIN) return process.env.MAGPIE_BIN;
+  const names = process.platform === "win32"
+    ? ["magpie.exe", "magpie.cmd", "magpie.bat", "magpie"]
+    : ["magpie"];
+  for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch (e) {}
+    }
+  }
+  const fixed = [
+    "/Applications/magpie.app/Contents/MacOS/magpie",
+    "/usr/local/bin/magpie",
+    "/opt/homebrew/bin/magpie"
+  ];
+  for (const candidate of fixed) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch (e) {}
+  }
+  return "";
+}
+
+function runMagpieCommand(args, bin) {
+  if (!bin) return "";
+  try {
+    return execFileSync(bin, args, {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true
+    }) || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function xdgDir(envName, fallbackName, home) {
+  const named = process.env[envName];
+  if (named && path.isAbsolute(named)) return path.join(named, "magpie");
+  return home ? path.join(home, fallbackName, "magpie") : "";
+}
+
+function parsePrefixedDir(output, label) {
+  const m = String(output || "").match(new RegExp("^\\s*" + label + ":\\s*(.+?)\\s*$", "m"));
+  return m && path.isAbsolute(m[1]) ? m[1] : "";
+}
+
+/** 快速判断文件尾部是否含 [CAMOUFLAGE_RECORD]（最多读 4MB），用于避开用户手建的空 app.log。 */
+function hasCamouflageRecords(filePath) {
+  try {
+    if (!filePath) return false;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const maxBytes = 4 * 1024 * 1024;
+    const start = Math.max(0, stat.size - maxBytes);
+    const fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(stat.size - start);
+    fs.readSync(fd, buffer, 0, buffer.length, start);
+    fs.closeSync(fd);
+    return buffer.toString("utf8").includes("[CAMOUFLAGE_RECORD]:");
+  } catch (e) {
+    return false;
+  }
+}
+
+function computeMagpiePaths() {
+  const home = resolveHomeDir();
+  const bin = magpieBin();
+  const sources = { config: "", cache: "", log: "" };
+
+  let configDir = process.env.MAGPIE_CONFIG_DIR || "";
+  let cacheDir = process.env.MAGPIE_CACHE_DIR || "";
+  let appLogPath = process.env.MAGPIE_LOG_PATH || "";
+  let cliLogPath = "";
+  if (configDir) sources.config = "env";
+  if (cacheDir) sources.cache = "env";
+  if (appLogPath) sources.log = "env";
+
+  // magpie data 输出两行：files: <配置目录> / cache: <缓存目录>
+  if (bin && (!configDir || !cacheDir)) {
+    const dataOut = runMagpieCommand(["data"], bin);
+    if (!configDir) {
+      const dir = parsePrefixedDir(dataOut, "files");
+      if (dir) { configDir = dir; sources.config = "cli"; }
+    }
+    if (!cacheDir) {
+      const dir = parsePrefixedDir(dataOut, "cache");
+      if (dir) { cacheDir = dir; sources.cache = "cli"; }
+    }
+  }
+
+  // magpie log --path 输出当前机器真实的 app.log 路径（首选，跨平台）。
+  if (bin && !appLogPath) {
+    const firstLine = String(runMagpieCommand(["log", "--path"], bin))
+      .split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+    if (path.isAbsolute(firstLine)) { appLogPath = firstLine; cliLogPath = firstLine; sources.log = "cli"; }
+  }
+
+  // 兜底：Magpie internal/appdir 规则（XDG 仅认绝对路径）。
+  if (!configDir) {
+    configDir = xdgDir("XDG_CONFIG_HOME", ".config", home);
+    if (configDir) sources.config = "xdg";
+  }
+  if (!cacheDir) {
+    cacheDir = xdgDir("XDG_CACHE_HOME", ".cache", home);
+    if (cacheDir) sources.cache = "xdg";
+  }
+  if (!appLogPath) {
+    const xdgState = process.env.XDG_STATE_HOME;
+    if (xdgState && path.isAbsolute(xdgState)) {
+      appLogPath = path.join(xdgState, "magpie", "app.log");
+      sources.log = "xdg-state";
+    } else if (process.platform === "darwin") {
+      appLogPath = home ? path.join(home, "Library", "Logs", "magpie", "app.log") : "";
+      sources.log = "macos";
+    } else if (process.platform === "win32") {
+      const localAppData = process.env.LOCALAPPDATA;
+      appLogPath = localAppData && path.isAbsolute(localAppData)
+        ? path.join(localAppData, "magpie", "logs", "app.log")
+        : (home ? path.join(home, "AppData", "Local", "magpie", "logs", "app.log") : "");
+      sources.log = "windows";
+    } else {
+      appLogPath = home ? path.join(home, ".local", "state", "magpie", "app.log") : "";
+      sources.log = "linux";
+    }
+  }
+
+  const candidates = [];
+  const pushCandidate = (candidatePath, source) => {
+    if (candidatePath && !candidates.some((c) => c.path === candidatePath)) {
+      candidates.push({ path: candidatePath, source });
+    }
+  };
+  pushCandidate(process.env.MAGPIE_LOG_PATH, "MAGPIE_LOG_PATH");
+  pushCandidate(cliLogPath, "magpie log --path");
+  // Magpie 便携模式：日志在数据目录下的 logs/app.log（internal/appdir.Logs）。
+  if (configDir) pushCandidate(path.join(configDir, "logs", "app.log"), "portable/logs");
+  const xdgState = process.env.XDG_STATE_HOME;
+  if (xdgState && path.isAbsolute(xdgState)) pushCandidate(path.join(xdgState, "magpie", "app.log"), "XDG_STATE_HOME");
+  if (home) pushCandidate(path.join(home, "Library", "Logs", "magpie", "app.log"), "macOS Library/Logs");
+  if (home) pushCandidate(path.join(home, ".local", "state", "magpie", "app.log"), "Linux ~/.local/state");
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData && path.isAbsolute(localAppData)) pushCandidate(path.join(localAppData, "magpie", "logs", "app.log"), "LOCALAPPDATA");
+  pushCandidate(appLogPath, "resolved");
+
+  // 未显式指定且 CLI 不可用时，不能仅凭 exists 就选空文件：
+  // 优先选真正含 [CAMOUFLAGE_RECORD] 的候选，其次才是存在的候选。
+  if (sources.log !== "env" && sources.log !== "cli") {
+    const currentHasRecords = hasCamouflageRecords(appLogPath);
+    if (!currentHasRecords) {
+      const withRecords = candidates.find((c) => c.path !== appLogPath && hasCamouflageRecords(c.path));
+      if (withRecords) {
+        appLogPath = withRecords.path;
+        sources.log = "records:" + withRecords.source;
+      } else if (appLogPath && !fs.existsSync(appLogPath)) {
+        const existing = candidates.find((c) => c.path !== appLogPath && fs.existsSync(c.path));
+        if (existing) {
+          appLogPath = existing.path;
+          sources.log = "existing:" + existing.source;
+        }
+      }
+    }
+  }
+
+  return {
+    homeDir: home,
+    configDir,
+    cacheDir,
+    appLogPath,
+    usageJsonlPath: configDir ? path.join(configDir, "usage.jsonl") : "",
+    pluginsConfigPath: configDir ? path.join(configDir, "plugins.json") : "",
+    providersStatePath: cacheDir ? path.join(cacheDir, "providers-state.json") : "",
+    providersConfigPath: configDir ? path.join(configDir, "providers.json") : "",
+    agentsStatePath: cacheDir ? path.join(cacheDir, "agents-state.json") : "",
+    magpieBin: bin,
+    sources,
+    candidates
+  };
+}
+
+let magpiePathsCache = null;
+let magpiePathsCacheKey = "";
+
+function magpiePathsEnvKey() {
+  return [
+    process.platform,
+    process.env.MAGPIE_BIN,
+    process.env.MAGPIE_CONFIG_DIR,
+    process.env.MAGPIE_CACHE_DIR,
+    process.env.MAGPIE_LOG_PATH,
+    process.env.HOME,
+    process.env.USERPROFILE,
+    process.env.XDG_CONFIG_HOME,
+    process.env.XDG_CACHE_HOME,
+    process.env.XDG_STATE_HOME,
+    process.env.LOCALAPPDATA,
+    process.env.PATH
+  ].map((value) => value || "").join("\u0000");
+}
+
+/**
+ * 解析 Magpie 的配置/缓存/日志路径。结果按环境签名缓存，
+ * 避免 daemon 每 1.5 秒轮询时反复启动 magpie CLI。
+ */
+export function resolveMagpiePaths() {
+  const key = magpiePathsEnvKey();
+  if (!magpiePathsCache || key !== magpiePathsCacheKey) {
+    magpiePathsCache = computeMagpiePaths();
+    magpiePathsCacheKey = key;
+  }
+  return magpiePathsCache;
+}
+
+const MAGPIE_PATHS = resolveMagpiePaths();
+
+const APP_LOG_PATH = MAGPIE_PATHS.appLogPath;
+const USAGE_JSONL_PATH = MAGPIE_PATHS.usageJsonlPath;
+const PLUGINS_CONFIG_PATH = MAGPIE_PATHS.pluginsConfigPath;
+const PROVIDERS_STATE_PATH = MAGPIE_PATHS.providersStatePath;
+const PROVIDERS_CONFIG_PATH = MAGPIE_PATHS.providersConfigPath;
+const AGENTS_STATE_PATH = MAGPIE_PATHS.agentsStatePath;
+
+// app.log 缺失时只提示一次（路径变化才再提示），避免 1.5 秒轮询刷屏。
+let lastAppLogNoticeKey = "";
+function reportAppLogStatus() {
+  const exists = !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH);
+  const key = String(APP_LOG_PATH) + "|" + exists;
+  if (key === lastAppLogNoticeKey) return;
+  lastAppLogNoticeKey = key;
+  if (exists) {
+    console.log("[Daemon] app.log: " + APP_LOG_PATH + " (exists=yes)");
+    return;
+  }
+  console.warn("[Daemon] app.log: " + (APP_LOG_PATH || "(未解析到)") + " (exists=no)");
+  const candidates = (MAGPIE_PATHS.candidates || [])
+    .map((c) => c.source + "=" + c.path)
+    .join(" | ");
+  console.warn("[Daemon] 候选路径: " + (candidates || "(无)"));
+  console.warn("[Daemon] 请确认可执行 magpie log --path，或用 MAGPIE_LOG_PATH 指定 app.log 路径。");
+}
 
 const HISTORY_JS_PATH = path.join(__dirname, "page/history-data.js");
 const REAL_PROVIDERS_JS_PATH = path.join(__dirname, "page/real-providers.js");
@@ -299,9 +563,9 @@ try {
   }
 } catch (e) {}
 
-/** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回是否有更新。 */
+/** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回解析到的记录条数。 */
 function ingestLogText(text, list) {
-  let updated = false;
+  let updatedCount = 0;
 
   for (const line of text.split("\n")) {
     const idx = line.indexOf("[CAMOUFLAGE_RECORD]:");
@@ -356,17 +620,18 @@ function ingestLogText(text, list) {
       } else {
         list.unshift(item);
       }
-      updated = true;
+      updatedCount++;
     } catch (e) {
       console.error("[Daemon] Failed to parse CAMOUFLAGE_RECORD:", e.message);
     }
   }
 
-  return updated;
+  return updatedCount;
 }
 
 function checkAppLogUpdates() {
   try {
+    reportAppLogStatus();
     if (!fs.existsSync(APP_LOG_PATH)) return;
     const stat = fs.statSync(APP_LOG_PATH);
     if (stat.size <= logLastSize) {
@@ -382,7 +647,7 @@ function checkAppLogUpdates() {
     logLastSize = stat.size;
 
     const list = loadHistoryList();
-    if (ingestLogText(buffer.toString("utf8"), list)) {
+    if (ingestLogText(buffer.toString("utf8"), list) > 0) {
       saveHistoryList(list);
     }
   } catch (e) {
@@ -393,7 +658,7 @@ function checkAppLogUpdates() {
 /** 一次性回填：扫描整个 app.log（最多 32MB 尾部），把已有记录全部导入历史。 */
 export function syncHistoryOnce() {
   try {
-    if (!fs.existsSync(APP_LOG_PATH)) return false;
+    if (!fs.existsSync(APP_LOG_PATH)) return { updated: false, records: 0 };
     const stat = fs.statSync(APP_LOG_PATH);
     const MAX_SCAN_BYTES = 32 * 1024 * 1024;
     const start = Math.max(0, stat.size - MAX_SCAN_BYTES);
@@ -408,12 +673,13 @@ export function syncHistoryOnce() {
     if (start > 0 && text.includes("\n")) text = text.slice(text.indexOf("\n") + 1);
 
     const list = loadHistoryList();
-    if (!ingestLogText(text, list)) return false;
+    const records = ingestLogText(text, list);
+    if (!records) return { updated: false, records: 0 };
     saveHistoryList(list);
-    return true;
+    return { updated: true, records };
   } catch (e) {
     console.error("[Daemon] syncHistoryOnce error:", e.message);
-    return false;
+    return { updated: false, records: 0 };
   }
 }
 
@@ -453,13 +719,19 @@ function syncRealClients() {
 // 导出一次性同步入口：postinstall / 手动 sync 复用同一份生成逻辑，
 // 避免出现「打包一份、运行另一份」的双实现。
 export function syncOnce() {
-  syncHistoryOnce();
+  const history = syncHistoryOnce();
   syncRealProviders();
   syncRealClients();
+  return {
+    appLogPath: APP_LOG_PATH,
+    exists: !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH),
+    records: history.records
+  };
 }
 
 function startDaemon() {
   console.log("[Daemon] Magpie Camouflage History Sync Daemon Started");
+  reportAppLogStatus();
   syncRealProviders();
   syncRealClients();
 

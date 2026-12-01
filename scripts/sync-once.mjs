@@ -8,7 +8,11 @@
 // 也必须被这里捕获，不能让 postinstall 把 npm install 弄失败。
 try {
   const { syncOnce } = await import("../daemon.mjs");
-  syncOnce();
+  const info = syncOnce();
+  console.log(
+    "[magpie-camouflage] app.log: " + (info.appLogPath || "(未解析到)") +
+    " (exists=" + (info.exists ? "yes" : "no") + ", records=" + info.records + ")"
+  );
   console.log("[magpie-camouflage] 已生成本机数据");
 } catch (error) {
   // 安装环境可能没有 Magpie 数据源，不能因此让 npm install 失败。

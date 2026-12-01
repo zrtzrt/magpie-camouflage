@@ -71,9 +71,25 @@ magpie plugin add magpie-camouflage
 页面里的供应商/账号/会话数据全部来自**本机生成**，不会随 npm 包发布：
 
 - npm 包里的 `page/real-*.js` 是空占位，真实账号在写入前已脱敏（邮箱 `ab***@example.com`、手机 `138****8000`、昵称 `张***`）。
-- 生成一次本机数据：`node scripts/sync-once.mjs`（`npm i` / `bun add` 安装时由 `postinstall` 自动执行；`magpie plugin add` 安装插件带 `--ignore-scripts`，装完手动跑一次即可）。v1.0.8 起 `sync-once` 会顺带把 `~/Library/Logs/magpie/app.log` 里已有的 `[CAMOUFLAGE_RECORD]` **一次性回填**到历史；持续记录仍需常驻 `node daemon.mjs`（daemon 只从启动时刻往后收，不回填存量）。
+- 生成一次本机数据：`node scripts/sync-once.mjs`（`npm i` / `bun add` 安装时由 `postinstall` 自动执行；`magpie plugin add` 安装插件带 `--ignore-scripts`，装完手动跑一次即可）。v1.0.8 起 `sync-once` 会顺带把 `~/Library/Logs/magpie/app.log` 里已有的 `[CAMOUFLAGE_RECORD]` **一次性回填**到历史；v1.0.9 起插件通过 `main: host.cjs` 在页面打开时自动拉起并守护 `daemon.mjs`，无需手动常驻（如需禁用设 `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1`）。
 - 中间件（`index.js`）运行在 magpie 的沙箱里，没有 `fs`/`process`，也不允许导入 `node:` 内置模块，所以生成数据不放在中间件里做。
 - 发布前 CI 会扫描仓库与 tarball，发现邮箱/手机号/密钥直接失败。
+
+### 📍 Magpie 路径自动探测（含容器环境）
+
+历史记录只来自 Magpie 的 `app.log` 中的 `[CAMOUFLAGE_RECORD]`（`usage.jsonl` 只有请求元数据，没有替换前后的文本，不能替代）。`daemon.mjs` 与 `scripts/sync-once.mjs` 会按以下顺序自动探测真实路径：
+
+1. **环境变量覆盖（最高优先级）**：`MAGPIE_LOG_PATH`（`app.log` 完整路径）、`MAGPIE_CONFIG_DIR`、`MAGPIE_CACHE_DIR`；`MAGPIE_BIN` 可指定 magpie 可执行文件。
+2. **调用 Magpie CLI**：`magpie log --path` 获取日志路径；`magpie data` 的 `files:` / `cache:` 两行获取配置与缓存目录。
+3. **按 Magpie appdir 规则兜底**：配置目录为 `$XDG_CONFIG_HOME/magpie`（仅绝对路径）否则 `~/.config/magpie`；缓存目录为 `$XDG_CACHE_HOME/magpie`（仅绝对路径）否则 `~/.cache/magpie`。日志目录 macOS 为 `~/Library/Logs/magpie`，Linux 为 `$XDG_STATE_HOME/magpie`（绝对时）否则 `~/.local/state/magpie`，Windows 为 `%LOCALAPPDATA%\magpie\logs`。
+
+容器/非 macOS 环境常见问题：镜像里没有 `$HOME/Library/Logs/magpie`，或手动创建的 `app.log` 是空文件。此时请先在容器内执行 `magpie log --path` 确认真实路径；若 Magpie 不在 PATH 中，可设置 `MAGPIE_BIN=/path/to/magpie`，或直接用 `MAGPIE_LOG_PATH=/path/to/app.log` 指定。未显式指定且 CLI 不可用时，插件会优先选择真正包含 `[CAMOUFLAGE_RECORD]` 的候选日志，而不是仅看文件是否存在。运行 `node scripts/sync-once.mjs` 会打印解析结果，例如：
+
+```text
+[magpie-camouflage] app.log: /data/magpie/app.log (exists=yes, records=12)
+```
+
+---
 
 ## 🛠️ 本地开发与调试
 
