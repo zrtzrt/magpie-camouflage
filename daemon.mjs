@@ -202,10 +202,17 @@ function computeMagpiePaths() {
     }
   }
 
+  const envDataDir = (process.env.MAGPIE_CAMOUFLAGE_DATA_DIR || "").trim();
+  const dataDir = envDataDir
+    ? path.resolve(envDataDir)
+    : (configDir ? path.join(configDir, "camouflage") : path.join(__dirname, "page", "data"));
+
   return {
     homeDir: home,
     configDir,
     cacheDir,
+    dataDir,
+    historyJsonPath: dataDir ? path.join(dataDir, "history.json") : "",
     appLogPath,
     usageJsonlPath: configDir ? path.join(configDir, "usage.jsonl") : "",
     pluginsConfigPath: configDir ? path.join(configDir, "plugins.json") : "",
@@ -228,6 +235,7 @@ function magpiePathsEnvKey() {
     process.env.MAGPIE_CONFIG_DIR,
     process.env.MAGPIE_CACHE_DIR,
     process.env.MAGPIE_LOG_PATH,
+    process.env.MAGPIE_CAMOUFLAGE_DATA_DIR,
     process.env.HOME,
     process.env.USERPROFILE,
     process.env.XDG_CONFIG_HOME,
@@ -253,6 +261,8 @@ export function resolveMagpiePaths() {
 
 const MAGPIE_PATHS = resolveMagpiePaths();
 
+const DATA_DIR = MAGPIE_PATHS.dataDir;
+const HISTORY_JSON_PATH = MAGPIE_PATHS.historyJsonPath;
 const APP_LOG_PATH = MAGPIE_PATHS.appLogPath;
 const USAGE_JSONL_PATH = MAGPIE_PATHS.usageJsonlPath;
 const PLUGINS_CONFIG_PATH = MAGPIE_PATHS.pluginsConfigPath;
@@ -260,15 +270,74 @@ const PROVIDERS_STATE_PATH = MAGPIE_PATHS.providersStatePath;
 const PROVIDERS_CONFIG_PATH = MAGPIE_PATHS.providersConfigPath;
 const AGENTS_STATE_PATH = MAGPIE_PATHS.agentsStatePath;
 
+/**
+ * 收集所有待扫描的日志文件路径：
+ * 1) computeMagpiePaths().candidates 里的显式候选
+ * 2) configDir/logs、XDG_STATE_HOME/magpie、~/Library/Logs/magpie、~/.local/state/magpie（及 LOCALAPPDATA）下的 *.log
+ */
+function collectLogPaths() {
+  const result = [];
+  const seenResolved = new Set();
+  const seenReal = new Set();
+
+  const pushLogPath = (filePath, source) => {
+    if (!filePath) return;
+    const resolved = path.resolve(filePath);
+    if (seenResolved.has(resolved)) return;
+    let real = "";
+    try {
+      if (fs.existsSync(resolved)) {
+        real = fs.realpathSync(resolved);
+        if (seenReal.has(real)) return;
+      }
+    } catch (_) {}
+    seenResolved.add(resolved);
+    if (real) seenReal.add(real);
+    result.push({ path: resolved, source });
+  };
+
+  for (const c of MAGPIE_PATHS.candidates || []) {
+    pushLogPath(c.path, c.source);
+  }
+
+  const globDirs = [];
+  if (MAGPIE_PATHS.configDir) globDirs.push({ dir: path.join(MAGPIE_PATHS.configDir, "logs"), source: "glob:config/logs" });
+  const xdgState = process.env.XDG_STATE_HOME;
+  if (xdgState && path.isAbsolute(xdgState)) globDirs.push({ dir: path.join(xdgState, "magpie"), source: "glob:XDG_STATE_HOME" });
+  if (MAGPIE_PATHS.homeDir) {
+    globDirs.push({ dir: path.join(MAGPIE_PATHS.homeDir, "Library", "Logs", "magpie"), source: "glob:Library/Logs" });
+    globDirs.push({ dir: path.join(MAGPIE_PATHS.homeDir, ".local", "state", "magpie"), source: "glob:.local/state" });
+  }
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData && path.isAbsolute(localAppData)) {
+    globDirs.push({ dir: path.join(localAppData, "magpie", "logs"), source: "glob:LOCALAPPDATA" });
+  }
+
+  for (const { dir, source } of globDirs) {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .filter((e) => (e.isFile() || e.isSymbolicLink()) && e.name.endsWith(".log"))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        pushLogPath(path.join(dir, entry.name), source);
+      }
+    } catch (_) {}
+  }
+
+  return result;
+}
+
 // app.log 缺失时只提示一次（路径变化才再提示），避免 1.5 秒轮询刷屏。
 let lastAppLogNoticeKey = "";
 function reportAppLogStatus() {
-  const exists = !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH);
-  const key = String(APP_LOG_PATH) + "|" + exists;
+  const logPaths = collectLogPaths();
+  const existing = logPaths.filter((l) => fs.existsSync(l.path)).map((l) => l.path);
+  const key = existing.join("|") + "::" + String(APP_LOG_PATH);
   if (key === lastAppLogNoticeKey) return;
   lastAppLogNoticeKey = key;
-  if (exists) {
-    console.log("[Daemon] app.log: " + APP_LOG_PATH + " (exists=yes)");
+  if (existing.length > 0) {
+    console.log("[Daemon] log candidates active (" + existing.length + "): " + existing.join(", "));
     return;
   }
   console.warn("[Daemon] app.log: " + (APP_LOG_PATH || "(未解析到)") + " (exists=no)");
@@ -285,6 +354,7 @@ const REAL_CLIENTS_JS_PATH = path.join(__dirname, "page/real-clients.js");
 
 const MAX_HISTORY = 50;
 const MAX_DIFF_BYTES = 8 * 1024 * 1024;
+const MAX_SCAN_BYTES = 32 * 1024 * 1024;
 
 function createTailState(filePath) {
   let offset = 0;
@@ -351,14 +421,67 @@ function readIncrementalLines(filePath, state) {
   return chunk.slice(0, cut + 1);
 }
 
+/** 一次性读取文件尾部最多 maxBytes 字节，若从中间开始则丢弃被截断的首行。 */
+function readTailWindow(filePath, maxBytes = MAX_SCAN_BYTES) {
+  const stat = fs.statSync(filePath);
+  const start = Math.max(0, stat.size - maxBytes);
+  const buffer = Buffer.alloc(stat.size - start);
+  let got = 0;
+  const fd = fs.openSync(filePath, "r");
+  try {
+    while (got < buffer.length) {
+      const n = fs.readSync(fd, buffer, got, buffer.length - got, start + got);
+      if (n <= 0) break;
+      got += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  let text = buffer.subarray(0, got).toString("utf8");
+  if (start > 0 && text.includes("\n")) {
+    text = text.slice(text.indexOf("\n") + 1);
+  }
+  return { text, endOffset: start + got, ino: stat.ino || 0 };
+}
+
 // 生成物每 30 秒重写一次；内容没变就不落盘，避免工作区永远处于脏状态。
 function writeIfChanged(filePath, content) {
   try {
     if (fs.existsSync(filePath) && fs.readFileSync(filePath, "utf8") === content) return false;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, content, "utf8");
     return true;
   } catch (e) {
     console.error("[Daemon] Error writing " + filePath + ":", e.message);
+    return false;
+  }
+}
+
+/** 原子写入 JSON 文件（tmp + rename），失败仅 warn 不崩溃。 */
+function writeJsonAtomic(filePath, data) {
+  if (!filePath) return false;
+  let tmpPath = "";
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const content = JSON.stringify(data, null, 2) + "\n";
+    if (fs.existsSync(filePath)) {
+      try {
+        if (fs.readFileSync(filePath, "utf8") === content) return false;
+      } catch (_) {}
+    }
+    tmpPath = path.join(
+      dir,
+      `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    );
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch (e) {
+    if (tmpPath) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch (_) {}
+    }
+    console.warn("[Daemon] Warning writing " + filePath + ":", e.message);
     return false;
   }
 }
@@ -410,29 +533,55 @@ function readPluginOptions() {
   }
 }
 
+function normalizeHistoryList(list, clearedAt = 0) {
+  const byId = new Map();
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!raw || typeof raw !== "object") continue;
+    if (clearedAt && raw.time && raw.time <= clearedAt) continue;
+    const id = raw.id ? String(raw.id) : "";
+    if (!id) continue;
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, raw);
+    } else if (prev.source === "usage" && raw.source !== "usage") {
+      // 同 id 存在时 log 优先，不让 usage 覆盖 log
+      byId.set(id, raw);
+    } else if (prev.source !== "usage" && raw.source === "usage") {
+      // 保留 log 来源条目
+    } else {
+      byId.set(id, Number(raw.time || 0) >= Number(prev.time || 0) ? raw : prev);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => Number(b.time || 0) - Number(a.time || 0))
+    .slice(0, MAX_HISTORY);
+}
+
+// 包外历史真相文件（<dataDir>/history.json）：更新或重装插件不丢失；rm -rf <dataDir> 即可清空。
 function loadHistoryList() {
   try {
-    if (!fs.existsSync(HISTORY_JS_PATH)) return [];
-    const content = fs.readFileSync(HISTORY_JS_PATH, "utf8");
-    const m = content.match(/window\.CAMOUFLAGE_HISTORY\s*=\s*(\[[\s\S]*\]);/);
-    if (m) return JSON.parse(m[1]);
-  } catch (e) {}
-  return [];
+    if (!HISTORY_JSON_PATH || !fs.existsSync(HISTORY_JSON_PATH)) return [];
+    const parsed = JSON.parse(fs.readFileSync(HISTORY_JSON_PATH, "utf8"));
+    if (Array.isArray(parsed)) return parsed;
+    return Array.isArray(parsed && parsed.entries) ? parsed.entries : [];
+  } catch (e) {
+    console.warn("[Daemon] Warning loading history.json:", e.message);
+    return [];
+  }
 }
 
 function saveHistoryList(list) {
-  try {
-    const opts = readPluginOptions();
-    const clearedAt = opts.historyClearedAt || 0;
-    if (clearedAt) {
-      list = list.filter((item) => !item.time || item.time > clearedAt);
-    }
-    list = list.slice(0, MAX_HISTORY);
-    const content = `// 自动生成的伪装历史记录 (最新 ${list.length} 条)\nwindow.CAMOUFLAGE_HISTORY = ${JSON.stringify(list, null, 2)};\n`;
-    writeIfChanged(HISTORY_JS_PATH, content);
-  } catch (e) {
-    console.error("[Daemon] Error saving history list:", e.message);
-  }
+  const opts = readPluginOptions();
+  const clearedAt = opts.historyClearedAt || 0;
+  const normalized = normalizeHistoryList(list, clearedAt);
+
+  // 1) 原子写入包外真相文件，失败仅 warn 不崩溃。
+  writeJsonAtomic(HISTORY_JSON_PATH, { version: 1, entries: normalized });
+
+  // 2) 渲染页面读取的生成物（包内可随时由 history.json 重建）。
+  const content = `// 自动生成的伪装历史记录 (最新 ${normalized.length} 条)\nwindow.CAMOUFLAGE_HISTORY = ${JSON.stringify(normalized, null, 2)};\n`;
+  writeIfChanged(HISTORY_JS_PATH, content);
+  return normalized;
 }
 
 function resolveProviderIcon(p) {
@@ -493,122 +642,113 @@ function syncRealProviders() {
 // 检查 usage.jsonl 增量更新
 const usageTailState = createTailState(USAGE_JSONL_PATH);
 
+function formatLocalTimestamp(ts) {
+  const dt = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+/**
+ * 将 usage.jsonl 的若干行合成为兜底历史条目并合并进 list。
+ * 同 id 或同客户端 3.5s 内已有 log 来源条目时不覆盖（log 优先）。
+ */
+function ingestUsageLines(lines, list) {
+  let count = 0;
+
+  for (const line of lines) {
+    if (!line || !line.trim()) continue;
+    try {
+      const row = JSON.parse(line.trim());
+      const ts = Date.parse(row.t);
+      if (!Number.isFinite(ts)) continue;
+
+      const rawId = (row.rid !== undefined && row.rid !== null && row.rid !== "") ? row.rid : row.route_id;
+      const itemId = "usage-" + (rawId !== undefined && rawId !== null && rawId !== "" ? rawId : ts);
+
+      const agent = row.agent || "default";
+      const provider = row.provider || "";
+      const reqModel = row.req || row.model || "";
+      const isRoutingGroup = reqModel.startsWith("group/");
+      const routingGroupId = isRoutingGroup ? reqModel.slice(6) : null;
+      const groupInfo = isRoutingGroup ? getRoutingGroupInfo(routingGroupId) : null;
+      const resolvedProvider = (provider && provider !== "group")
+        ? provider
+        : (groupInfo?.members?.[0] || provider || "");
+
+      const record = {
+        id: itemId,
+        time: ts,
+        timestamp: formatLocalTimestamp(ts),
+        model: reqModel || row.model || "unknown",
+        provider: resolvedProvider,
+        client: agent,
+        clientStripped: false,
+        strippedRules: [],
+        providerInjected: false,
+        injectedInfo: null,
+        status: "无正文记录（来自用量日志）",
+        fullBefore: "",
+        fullAfter: "",
+        source: "usage"
+      };
+
+      const byIdIdx = list.findIndex((h) => h.id === itemId);
+      if (byIdIdx !== -1) {
+        if (list[byIdIdx].source !== "usage") {
+          continue;
+        }
+        list[byIdIdx] = { ...list[byIdIdx], ...record };
+        count++;
+        continue;
+      }
+
+      const hasNearbyLog = list.some(
+        (h) => h.source !== "usage" && Math.abs(Number(h.time || 0) - ts) < 3500 && h.client === agent
+      );
+      if (hasNearbyLog) continue;
+
+      list.unshift(record);
+      count++;
+    } catch (_) {}
+  }
+
+  return count;
+}
+
 function checkUsageUpdates() {
   try {
     const complete = readIncrementalLines(USAGE_JSONL_PATH, usageTailState);
-    if (!complete) return;
+    if (!complete) return 0;
 
     const lines = complete.split("\n").filter(Boolean);
-    if (!lines.length) return;
-    const opts = readPluginOptions();
-    const providers = opts.providers || {};
-    const clients = opts.clients || {};
+    if (!lines.length) return 0;
 
-    let list = loadHistoryList();
-    let updated = false;
-
-    for (const line of lines) {
-      try {
-        const row = JSON.parse(line.trim());
-        const agent = row.agent || "default";
-        const provider = row.provider || "default";
-        const reqModel = row.req || row.model || "";
-        const isRoutingGroup = reqModel.startsWith("group/");
-        const routingGroupId = isRoutingGroup ? reqModel.slice(6) : null;
-        const groupInfo = isRoutingGroup ? getRoutingGroupInfo(routingGroupId) : null;
-
-        // 检查是否有匹配的规则配置
-        const provCfg = providers[provider] || (isRoutingGroup ? (providers["group/" + routingGroupId] || providers[routingGroupId]) : null);
-        const clientCfg = clients[agent];
-
-        const tStr = row.t;
-        const dt = new Date(tStr);
-        const ts = dt.getTime();
-        const pad = (n) => String(n).padStart(2, "0");
-        const formattedTime = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
-        const itemId = "req-" + (row.route_id || ts);
-
-        // 去重匹配：同 route_id 或时间在 3.5 秒内的同客户端请求
-        const existingIdx = list.findIndex(
-          (h) => h.id === itemId || (Math.abs(h.time - ts) < 3500 && h.client === agent)
-        );
-
-        const hasClientRules = !!(clientCfg && clientCfg.enabled !== false && clientCfg.rules && clientCfg.rules.some((r) => r && r.enabled !== false && String(typeof r === "string" ? r : r.pattern || "").trim()));
-        const hasProvPrompt = !!(provCfg && provCfg.enabled !== false && provCfg.prompt && provCfg.prompt.trim());
-
-        let status = "未触发规则 (直通)";
-        if (hasClientRules && hasProvPrompt) {
-          status = "双向替换成功";
-        } else if (hasClientRules) {
-          status = "客户端特征屏蔽成功";
-        } else if (hasProvPrompt) {
-          status = "供应商提示词附加成功";
-        }
-
-        const cleanRules = hasClientRules
-          ? clientCfg.rules
-              .filter((r) => r && r.enabled !== false && String(typeof r === "string" ? r : r.pattern || "").trim())
-              .map((r) => (typeof r === "string" ? r : r.pattern))
-              .filter(Boolean)
-          : [];
-        const pattern = cleanRules[0] || "";
-        const injectedPrompt = hasProvPrompt ? provCfg.prompt : "";
-
-        const before = pattern
-          ? `${pattern}\n\n[${agent.toUpperCase()} 真实调用上下文 - tokens in: ${row.in || 0}]`
-          : `[${agent.toUpperCase()} 请求上下文 - tokens in: ${row.in || 0}]`;
-        const after = injectedPrompt
-          ? `${injectedPrompt}\n\n[${agent.toUpperCase()} 请求上下文 - tokens in: ${row.in || 0}]`
-          : `[${agent.toUpperCase()} 请求上下文 - tokens in: ${row.in || 0}]`;
-
-        const record = {
-          id: itemId,
-          time: ts,
-          timestamp: formattedTime,
-          model: reqModel || row.model || "unknown",
-          servedModel: row.served || row.model || "unknown",
-          provider: (provider && provider !== "group") ? provider : (groupInfo?.members?.[0] || provider || ""),
-          client: agent,
-          clientStripped: hasClientRules,
-          strippedRules: cleanRules,
-          providerInjected: hasProvPrompt,
-          injectedInfo: hasProvPrompt ? { chars: injectedPrompt.length, length: injectedPrompt.length, position: provCfg.position || "prepend" } : null,
-          status: status,
-          fullBefore: before,
-          fullAfter: after
-        };
-
-        if (existingIdx !== -1) {
-          // 合并已有记录，优先保留真实的 fullBefore/fullAfter
-          const resolvedProv = (provider && provider !== "group")
-            ? provider
-            : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (groupInfo?.members?.[0] || provider || ""));
-          delete list[existingIdx].routingGroup;
-          list[existingIdx] = {
-            ...list[existingIdx],
-            ...record,
-            fullBefore: list[existingIdx].fullBefore || record.fullBefore,
-            fullAfter: list[existingIdx].fullAfter || record.fullAfter,
-            provider: resolvedProv
-          };
-          delete list[existingIdx].routingGroup;
-        } else {
-          list.unshift(record);
-        }
-        updated = true;
-      } catch (err) {}
-    }
-
-    if (updated) {
+    const list = loadHistoryList();
+    const count = ingestUsageLines(lines, list);
+    if (count > 0) {
       saveHistoryList(list);
     }
+    return count;
   } catch (e) {
     console.error("[Daemon] checkUsageUpdates error:", e.message);
+    return 0;
   }
 }
 
-// 检查 app.log 中的 [CAMOUFLAGE_RECORD]
-const logTailState = createTailState(APP_LOG_PATH);
+// 检查 app.log 中的 [CAMOUFLAGE_RECORD]。日志可能出现在多个位置（桌面 app、容器
+// 便携目录、XDG_STATE_HOME），每个文件独立维护 tail offset（Map<path, state>）。
+const logTailStates = new Map();
+
+function getOrCreateLogTailState(filePath, startAtEnd = false) {
+  let state = logTailStates.get(filePath);
+  if (!state) {
+    state = startAtEnd
+      ? createTailState(filePath)
+      : { offset: 0, ino: 0, tailRest: "", decoder: new StringDecoder("utf8") };
+    logTailStates.set(filePath, state);
+  }
+  return state;
+}
 
 /** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回解析到的记录条数。 */
 function ingestLogText(text, list) {
@@ -620,6 +760,7 @@ function ingestLogText(text, list) {
     const jsonStr = line.slice(idx + "[CAMOUFLAGE_RECORD]:".length).trim();
     try {
       const item = JSON.parse(jsonStr);
+      if (!item.id) item.id = "log-" + (item.time || Date.now());
 
       // 规范化 strippedRules 为纯字符串数组
       if (Array.isArray(item.strippedRules)) {
@@ -649,9 +790,11 @@ function ingestLogText(text, list) {
         }
       }
       delete item.routingGroup;
+      item.source = "log";
 
       const existingIdx = list.findIndex(
-        (h) => h.id === item.id || (Math.abs(h.time - item.time) < 3500 && h.client === item.client)
+        (h) => h.id === item.id ||
+          (h.source === "usage" && Math.abs(Number(h.time || 0) - Number(item.time || 0)) < 3500 && h.client === item.client)
       );
 
       if (existingIdx !== -1) {
@@ -679,70 +822,121 @@ function ingestLogText(text, list) {
 function checkAppLogUpdates() {
   try {
     reportAppLogStatus();
-    const complete = readIncrementalLines(APP_LOG_PATH, logTailState);
-    if (!complete) return;
+    const logPaths = collectLogPaths();
+    const chunks = [];
+    for (const { path: logPath } of logPaths) {
+      const state = getOrCreateLogTailState(logPath, false);
+      const complete = readIncrementalLines(logPath, state);
+      if (complete) chunks.push(complete);
+    }
+    if (!chunks.length) return 0;
 
     const list = loadHistoryList();
-    if (ingestLogText(complete, list) > 0) {
+    let totalIngested = 0;
+    for (const chunk of chunks) {
+      totalIngested += ingestLogText(chunk, list);
+    }
+    if (totalIngested > 0) {
       saveHistoryList(list);
     }
+    return totalIngested;
   } catch (e) {
     console.error("[Daemon] checkAppLogUpdates error:", e.message);
+    return 0;
   }
 }
 
-/** 一次性回填：扫描整个 app.log（最多 32MB 尾部），把已有记录全部导入历史。 */
+/** 一次性回填：扫描所有候选及 *.log（每文件最多 32MB 尾部），无记录时用 usage.jsonl 兜底，并持久化到 history.json + page/history-data.js。 */
 export function syncHistoryOnce() {
   try {
-    if (!fs.existsSync(APP_LOG_PATH)) {
-      resetTailState(logTailState, 0);
-      return { updated: false, records: 0 };
-    }
-    const stat = fs.statSync(APP_LOG_PATH);
-    const MAX_SCAN_BYTES = 32 * 1024 * 1024;
-    const start = Math.max(0, stat.size - MAX_SCAN_BYTES);
-    const buffer = Buffer.alloc(stat.size - start);
-    let got = 0;
-    const fd = fs.openSync(APP_LOG_PATH, "r");
-    try {
-      while (got < buffer.length) {
-        const n = fs.readSync(fd, buffer, got, buffer.length - got, start + got);
-        if (n <= 0) break;
-        got += n;
+    let list = loadHistoryList();
+    const logPaths = collectLogPaths();
+    const logs = [];
+    let totalLogRecords = 0;
+
+    for (const { path: logPath } of logPaths) {
+      const state = getOrCreateLogTailState(logPath, false);
+      let exists = false;
+      try {
+        exists = !!logPath && fs.existsSync(logPath) && fs.statSync(logPath).isFile();
+      } catch (_) {
+        exists = false;
       }
-    } finally {
-      fs.closeSync(fd);
+      if (!exists) {
+        resetTailState(state, 0, 0);
+        logs.push({ path: logPath, exists: false, records: 0 });
+        continue;
+      }
+      try {
+        const { text, endOffset, ino } = readTailWindow(logPath, MAX_SCAN_BYTES);
+        resetTailState(state, endOffset, ino);
+        const records = ingestLogText(text, list);
+        totalLogRecords += records;
+        logs.push({ path: logPath, exists: true, records });
+      } catch (err) {
+        console.warn("[Daemon] Warning reading log " + logPath + ":", err.message);
+        logs.push({ path: logPath, exists: true, records: 0 });
+      }
     }
-    resetTailState(logTailState, start + got, stat.ino || 0);
 
-    let text = buffer.subarray(0, got).toString("utf8");
-    // 从文件中间开始时，丢掉被截断的第一行，避免半条 JSON 报错。
-    if (start > 0 && text.includes("\n")) text = text.slice(text.indexOf("\n") + 1);
+    let usageRecords = 0;
+    if (totalLogRecords === 0 && USAGE_JSONL_PATH && fs.existsSync(USAGE_JSONL_PATH)) {
+      try {
+        const { text, endOffset, ino } = readTailWindow(USAGE_JSONL_PATH, MAX_SCAN_BYTES);
+        resetTailState(usageTailState, endOffset, ino);
+        const lines = text.split("\n").filter(Boolean);
+        usageRecords = ingestUsageLines(lines, list);
+      } catch (err) {
+        console.warn("[Daemon] Warning reading usage.jsonl:", err.message);
+      }
+    }
 
-    const list = loadHistoryList();
-    const records = ingestLogText(text, list);
-    if (!records) return { updated: false, records: 0 };
-    saveHistoryList(list);
-    return { updated: true, records };
+    const opts = readPluginOptions();
+    const clearedAt = opts.historyClearedAt || 0;
+    if (totalLogRecords > 0 || usageRecords > 0 || list.length > 0 || !fs.existsSync(HISTORY_JS_PATH)) {
+      list = saveHistoryList(list);
+    } else {
+      list = normalizeHistoryList(list, clearedAt);
+    }
+
+    return {
+      updated: totalLogRecords > 0 || usageRecords > 0,
+      records: totalLogRecords,
+      usageRecords,
+      historyCount: list.length,
+      logs
+    };
   } catch (e) {
     console.error("[Daemon] syncHistoryOnce error:", e.message);
-    return { updated: false, records: 0 };
+    return { updated: false, records: 0, usageRecords: 0, historyCount: 0, logs: [] };
   }
 }
 
 /**
- * 启动回填：把 app.log 里的存量 [CAMOUFLAGE_RECORD] 一次性导入历史，并输出可诊断日志。
- * syncHistoryOnce 会把 logLastSize 推到文件 EOF，之后 checkAppLogUpdates 只消费新增内容。
+ * 启动回填：把所有候选日志里的存量 [CAMOUFLAGE_RECORD] 一次性导入历史，并输出可诊断日志。
+ * syncHistoryOnce 会把各文件的 tail offset 推到 EOF，之后 checkAppLogUpdates 只消费新增内容。
  */
 export function syncStartup() {
-  const exists = !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH);
   const result = syncHistoryOnce();
-  if (!exists) {
-    console.warn("[Daemon] 启动回填 app.log：未找到日志文件 " + (APP_LOG_PATH || "(路径未解析到)") + "，跳过历史回填");
+  const activeLogs = (result.logs || []).filter((l) => l.exists);
+  if (activeLogs.length === 0) {
+    console.warn(
+      "[Daemon] 启动回填 app.log：未找到日志文件 " +
+      (APP_LOG_PATH || "(路径未解析到)") +
+      (result.usageRecords ? `，usage.jsonl 兜底 ${result.usageRecords} 条` : "，跳过历史回填")
+    );
   } else if (!result.records) {
-    console.log("[Daemon] 启动回填 app.log：0 条记录 (" + APP_LOG_PATH + ")");
+    console.log(
+      "[Daemon] 启动回填 app.log：0 条记录 (" +
+      activeLogs.map((l) => l.path).join(", ") +
+      ")" +
+      (result.usageRecords ? `，usage.jsonl 兜底 ${result.usageRecords} 条` : "")
+    );
   } else {
-    console.log("[Daemon] 启动回填 app.log：" + result.records + " 条记录 (" + APP_LOG_PATH + ")");
+    console.log(
+      "[Daemon] 启动回填 app.log：" + result.records + " 条记录 (" +
+      activeLogs.map((l) => `${l.path}:${l.records}`).join(", ") + ")"
+    );
   }
   return result;
 }
@@ -789,21 +983,28 @@ export function syncOnce() {
   return {
     appLogPath: APP_LOG_PATH,
     exists: !!APP_LOG_PATH && fs.existsSync(APP_LOG_PATH),
-    records: history.records
+    records: history.records,
+    dataDir: DATA_DIR,
+    historyJsonPath: HISTORY_JSON_PATH,
+    historyCount: history.historyCount,
+    logs: history.logs,
+    usageFallbackCount: history.usageRecords
   };
 }
 
 function startDaemon() {
   console.log("[Daemon] Magpie Camouflage History Sync Daemon Started");
   reportAppLogStatus();
-  // 先回填存量历史（同时把 logLastSize 推到 EOF），后续 1.5s 轮询只读新增，避免重复消费。
+  // 先回填存量历史（同时把各日志文件 offset 推到 EOF），后续 1.5s 轮询只读新增，避免重复消费。
   syncStartup();
   syncRealProviders();
   syncRealClients();
 
   setInterval(() => {
-    checkAppLogUpdates();
-    checkUsageUpdates();
+    const newLogRecords = checkAppLogUpdates();
+    if (newLogRecords === 0) {
+      checkUsageUpdates();
+    }
   }, 1500);
 
   // 每 30 秒同步一次真实供应商与本机 Agent 客户端

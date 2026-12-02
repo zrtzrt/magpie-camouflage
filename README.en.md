@@ -72,21 +72,24 @@ Provider/account/session data shown in the panel is generated **locally** and is
 
 - `page/real-*.js` in the published package are empty placeholders; real accounts are masked before writing (`ab***@example.com`, `138****8000`, `张***`).
 - The package includes built-in reference session templates (`page/builtin-sessions.js`, free of PII); real local sessions in `REAL_SESSIONS` take precedence and override them, while built-in templates serve as a fallback when no local sessions exist. The package also ships `page/builtin-sessions.js` with built-in reference session templates, so the Client/Provider → Extract Content dropdown still works when local `REAL_SESSIONS` is empty; real local sessions always take precedence.
-- Opening the camouflage page makes Magpie's page host (`main: host.cjs`) start and supervise `daemon.mjs` automatically. On startup the daemon scans `~/Library/Logs/magpie/app.log` and **backfills** existing `[CAMOUFLAGE_RECORD]` entries into the history panel, then keeps syncing new entries every 1.5s — no manual command is needed. `node scripts/sync-once.mjs` remains only as an optional diagnostic/manual one-shot (also run by `postinstall` for npm/bun installs; `magpie plugin add` uses `--ignore-scripts`, but no manual run is required because opening the page backfills automatically). Set `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1` to disable the daemon.
+- Opening the camouflage page makes Magpie's page host (`main: host.cjs`) start and supervise `daemon.mjs` automatically. On startup the daemon loads out-of-package persisted history, scans all candidate log files (including `*.log`) to **backfill** existing `[CAMOUFLAGE_RECORD]` entries (falling back to `usage.jsonl` when no log records exist), then keeps syncing new entries every 1.5s — no manual command is needed. `node scripts/sync-once.mjs` remains only as an optional diagnostic/manual one-shot (also run by `postinstall` for npm/bun installs; `magpie plugin add` uses `--ignore-scripts`, but no manual run is required because opening the page backfills automatically). Set `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1` to disable the daemon.
+- **Out-of-package persistence**: History is persisted in `<dataDir>/history.json` outside the plugin package (`MAGPIE_CAMOUFLAGE_DATA_DIR` first, otherwise `<configDir>/camouflage`, defaulting to `~/.config/magpie/camouflage/history.json`), while `page/history-data.js` is only a rendered cache for the UI. Updating or reinstalling the plugin preserves history; to clear all persisted history, run `rm -rf ~/.config/magpie/camouflage` (or your `MAGPIE_CAMOUFLAGE_DATA_DIR`).
 - The middleware (`index.js`) runs inside Magpie's sandbox without `fs`/`process`, and may not import `node:` built-ins, so generation happens outside the middleware.
 
 ### 📍 Automatic Magpie Path Detection (Including Containers)
 
-History content comes only from `[CAMOUFLAGE_RECORD]` lines in Magpie's `app.log` (`usage.jsonl` contains request metadata only and cannot replace it). `daemon.mjs` and `scripts/sync-once.mjs` resolve paths in this order:
+History entries come primarily from `[CAMOUFLAGE_RECORD]` lines across all Magpie log candidates (`app.log` and `*.log` in candidate log directories); when no new log records are found in a round, `usage.jsonl` is used as a metadata-only fallback (`source="usage"`). `daemon.mjs` and `scripts/sync-once.mjs` resolve paths in this order:
 
-1. **Environment overrides (highest priority)**: `MAGPIE_LOG_PATH` (full path to `app.log`), `MAGPIE_CONFIG_DIR`, `MAGPIE_CACHE_DIR`; `MAGPIE_BIN` can point to the magpie executable.
+1. **Environment overrides (highest priority)**: `MAGPIE_CAMOUFLAGE_DATA_DIR` (out-of-package history dir), `MAGPIE_LOG_PATH` (full path to `app.log`), `MAGPIE_CONFIG_DIR`, `MAGPIE_CACHE_DIR`; `MAGPIE_BIN` can point to the magpie executable.
 2. **Magpie CLI**: `magpie log --path` for the log path, and the `files:` / `cache:` lines of `magpie data` for the config and cache folders.
-3. **Magpie appdir fallback**: config is `$XDG_CONFIG_HOME/magpie` (absolute only) else `~/.config/magpie`; cache is `$XDG_CACHE_HOME/magpie` (absolute only) else `~/.cache/magpie`. Logs are `~/Library/Logs/magpie` on macOS, `$XDG_STATE_HOME/magpie` (absolute only) else `~/.local/state/magpie` on Linux, and `%LOCALAPPDATA%\magpie\logs` on Windows.
+3. **Magpie appdir fallback**: config is `$XDG_CONFIG_HOME/magpie` (absolute only) else `~/.config/magpie`; cache is `$XDG_CACHE_HOME/magpie` (absolute only) else `~/.cache/magpie`. Log scanning covers `<configDir>/logs/*.log`, `$XDG_STATE_HOME/magpie/*.log`, `~/Library/Logs/magpie/*.log`, `~/.local/state/magpie/*.log`, and `%LOCALAPPDATA%\magpie\logs` on Windows.
 
-Container/non-macOS notes: the image may not have `$HOME/Library/Logs/magpie`, and a manually created `app.log` may be empty. Run `magpie log --path` inside the container to confirm the real path; if Magpie is not on PATH, set `MAGPIE_BIN=/path/to/magpie` or `MAGPIE_LOG_PATH=/path/to/app.log` directly. When no override or CLI is available, candidates that actually contain `[CAMOUFLAGE_RECORD]` are preferred over files that merely exist. Optional diagnostic: `node scripts/sync-once.mjs` prints the resolved result and performs a manual one-shot backfill, for example:
+Container/non-macOS notes: the image may not have `$HOME/Library/Logs/magpie`, and a manually created `app.log` may be empty. All candidate logs and `*.log` files are scanned automatically, with `usage.jsonl` fallback when no body logs exist. You can also run `magpie log --path` inside the container and set `MAGPIE_BIN=/path/to/magpie` or `MAGPIE_LOG_PATH=/path/to/app.log`. Optional diagnostic: `node scripts/sync-once.mjs` prints the resolved paths and performs a manual one-shot backfill, for example:
 
 ```text
-[magpie-camouflage] app.log: /data/magpie/app.log (exists=yes, records=12)
+[magpie-camouflage] data: /root/.config/magpie/camouflage (history.json entries=12)
+[magpie-camouflage] log: /data/magpie/app.log (exists=yes, records=12)
+[magpie-camouflage] usage fallback: 0 entries
 ```
 
 ---

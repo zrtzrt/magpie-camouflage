@@ -10,9 +10,19 @@ try {
   const { syncOnce } = await import("../daemon.mjs");
   const info = syncOnce();
   console.log(
-    "[magpie-camouflage] app.log: " + (info.appLogPath || "(未解析到)") +
-    " (exists=" + (info.exists ? "yes" : "no") + ", records=" + info.records + ")"
+    "[magpie-camouflage] data: " + (info.dataDir || "(未解析到)") +
+    " (history.json entries=" + (info.historyCount ?? 0) + ")"
   );
+  const logs = Array.isArray(info.logs) && info.logs.length
+    ? info.logs
+    : [{ path: info.appLogPath, exists: info.exists, records: info.records }];
+  for (const log of logs) {
+    console.log(
+      "[magpie-camouflage] log: " + (log.path || "(未解析到)") +
+      " (exists=" + (log.exists ? "yes" : "no") + ", records=" + (log.records ?? 0) + ")"
+    );
+  }
+  console.log("[magpie-camouflage] usage fallback: " + (info.usageFallbackCount ?? 0) + " entries");
   console.log("[magpie-camouflage] 已生成本机数据");
 } catch (error) {
   // 安装环境可能没有 Magpie 数据源，不能因此让 npm install 失败。

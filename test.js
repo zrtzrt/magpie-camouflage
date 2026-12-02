@@ -204,6 +204,7 @@ await runTest("测试 11: syncOnce 会从 app.log 回填历史记录", async () 
         MAGPIE_LOG_PATH: "",
         MAGPIE_CONFIG_DIR: "",
         MAGPIE_CACHE_DIR: "",
+        MAGPIE_CAMOUFLAGE_DATA_DIR: "",
         XDG_STATE_HOME: "",
         XDG_CONFIG_HOME: "",
         XDG_CACHE_HOME: "",
@@ -256,11 +257,15 @@ async function runSyncInfo(pkg, env) {
   return JSON.parse(stdout.trim());
 }
 
-function readHistoryIds(pkg, path) {
+function readHistoryEntries(pkg, path) {
   const out = fs.readFileSync(path.join(pkg, "page/history-data.js"), "utf8");
   const m = out.match(/window\.CAMOUFLAGE_HISTORY\s*=\s*(\[[\s\S]*\]);/);
   if (!m) throw new Error("syncOnce 未生成 history-data.js");
-  return JSON.parse(m[1]).map((x) => x.id);
+  return JSON.parse(m[1]);
+}
+
+function readHistoryIds(pkg, path) {
+  return readHistoryEntries(pkg, path).map((x) => x.id);
 }
 
 function baseEnv(home, extra) {
@@ -271,6 +276,7 @@ function baseEnv(home, extra) {
     MAGPIE_LOG_PATH: "",
     MAGPIE_CONFIG_DIR: "",
     MAGPIE_CACHE_DIR: "",
+    MAGPIE_CAMOUFLAGE_DATA_DIR: "",
     XDG_STATE_HOME: "",
     XDG_CONFIG_HOME: "",
     XDG_CACHE_HOME: "",
@@ -525,6 +531,181 @@ await runTest("测试 17: page/builtin-sessions.js 导出非空 window.BUILTIN_S
   const realIdx = html.indexOf('<script src="real-sessions.js"></script>');
   if (builtinIdx === -1 || realIdx === -1 || builtinIdx > realIdx) {
     throw new Error("page/index.html 必须在 real-sessions.js 之前加载 builtin-sessions.js");
+  }
+});
+
+// 测试 18: 包外持久化 —— 删掉 page/history-data.js 模拟插件更新后，历史仍能从 <dataDir>/history.json 恢复
+await runTest("测试 18: 包外持久化 —— 删掉 page/history-data.js 后从 history.json 恢复历史", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-persist-");
+  try {
+    const appLog = path.join(home, "Library/Logs/magpie/app.log");
+    fs.mkdirSync(path.dirname(appLog), { recursive: true });
+    const records = [
+      { id: "req-persist-1", time: 1796001000000, timestamp: "2026-12-01 12:00:00", client: "dsh", provider: "deepseek", status: "持久化测试 1", fullBefore: "before1", fullAfter: "after1" },
+      { id: "req-persist-2", time: 1796001100000, timestamp: "2026-12-01 12:01:40", client: "claude", provider: "openai", status: "持久化测试 2", fullBefore: "before2", fullAfter: "after2" }
+    ];
+    fs.writeFileSync(appLog, records
+      .map((r) => `2026/12/01 12:00:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify(r)}`)
+      .join("\n") + "\n");
+
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    const first = await runSyncInfo(pkg, env);
+    const expectedJsonPath = path.join(home, ".config/magpie/camouflage/history.json");
+    if (first.paths.historyJsonPath !== expectedJsonPath) {
+      throw new Error("historyJsonPath 解析不对: " + first.paths.historyJsonPath);
+    }
+    if (!fs.existsSync(expectedJsonPath)) {
+      throw new Error("未在包外生成 history.json: " + expectedJsonPath);
+    }
+    const persisted = JSON.parse(fs.readFileSync(expectedJsonPath, "utf8"));
+    if (persisted.version !== 1 || !Array.isArray(persisted.entries) || persisted.entries.length !== 2) {
+      throw new Error("history.json 结构或条目数异常: " + JSON.stringify(persisted));
+    }
+
+    // 模拟插件更新：删除包内 page/history-data.js，且清空 app.log 确保只能从 history.json 恢复
+    fs.rmSync(path.join(pkg, "page/history-data.js"), { force: true });
+    fs.rmSync(appLog, { force: true });
+
+    const second = await runSyncInfo(pkg, env);
+    if (second.result.historyCount !== 2) {
+      throw new Error("插件更新后 historyCount 应仍为 2，实际: " + JSON.stringify(second.result));
+    }
+    const ids = readHistoryIds(pkg, path);
+    if (!ids.includes("req-persist-1") || !ids.includes("req-persist-2")) {
+      throw new Error("删掉 page/history-data.js 后未能从 history.json 恢复历史，得到: " + JSON.stringify(ids));
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 19: 多日志候选 —— configDir/logs/app.log、Library/Logs/magpie/app.log 与同目录 *.log 都能收进历史
+await runTest("测试 19: 多日志候选及 *.log 均可被收进历史", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-multilog-");
+  try {
+    const configLog = path.join(home, ".config/magpie/logs/app.log");
+    const macLog = path.join(home, "Library/Logs/magpie/app.log");
+    const extraGlobLog = path.join(home, "Library/Logs/magpie/gateway.log");
+    fs.mkdirSync(path.dirname(configLog), { recursive: true });
+    fs.mkdirSync(path.dirname(macLog), { recursive: true });
+
+    fs.writeFileSync(configLog, `2026/12/01 12:10:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify({
+      id: "req-multi-config", time: 1796001200000, timestamp: "2026-12-01 12:10:00", client: "dsh", provider: "deepseek", status: "config 日志"
+    })}\n`);
+    fs.writeFileSync(macLog, `2026/12/01 12:11:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify({
+      id: "req-multi-mac", time: 1796001260000, timestamp: "2026-12-01 12:11:00", client: "claude", provider: "openai", status: "mac 日志"
+    })}\n`);
+    fs.writeFileSync(extraGlobLog, `2026/12/01 12:12:00 middleware /x [error]: [CAMOUFLAGE_RECORD]:${JSON.stringify({
+      id: "req-multi-glob", time: 1796001320000, timestamp: "2026-12-01 12:12:00", client: "codex", provider: "openai", status: "glob 日志"
+    })}\n`);
+
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    const { result } = await runSyncInfo(pkg, env);
+    if (result.records !== 3) {
+      throw new Error("应从多日志候选收集到 3 条记录，实际: " + JSON.stringify(result));
+    }
+    const entries = readHistoryEntries(pkg, path);
+    const ids = entries.map((e) => e.id);
+    if (ids[0] !== "req-multi-glob" || ids[1] !== "req-multi-mac" || ids[2] !== "req-multi-config") {
+      throw new Error("多日志候选合并或倒序结果不对: " + JSON.stringify(ids));
+    }
+    if (!entries.every((e) => e.source === "log")) {
+      throw new Error("app.log 来源条目应标记 source=log: " + JSON.stringify(entries));
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 20: usage 兜底 —— 无 app.log 只有 usage.jsonl 时合成 source=usage 且 id 以 usage- 开头
+await runTest("测试 20: 无 app.log 时从 usage.jsonl 兜底生成历史条目", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-usage-");
+  try {
+    const usagePath = path.join(home, ".config/magpie/usage.jsonl");
+    fs.mkdirSync(path.dirname(usagePath), { recursive: true });
+    const rows = [
+      { route_id: 1796002000001, rid: "rid-abc-1", t: "2026-12-01T13:00:00.000+08:00", agent: "dsh", provider: "deepseek", model: "deepseek-chat", req: "deepseek/deepseek-chat" },
+      { route_id: 1796002005002, t: "2026-12-01T13:01:00.000+08:00", agent: "claude", provider: "openai", model: "gpt-4o", req: "openai/gpt-4o" }
+    ];
+    fs.writeFileSync(usagePath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    const { result } = await runSyncInfo(pkg, env);
+    if (result.records !== 0 || result.usageFallbackCount !== 2) {
+      throw new Error("usage 兜底计数异常: " + JSON.stringify(result));
+    }
+    const entries = readHistoryEntries(pkg, path);
+    if (entries.length !== 2) throw new Error("应生成 2 条 usage 兜底记录，实际: " + JSON.stringify(entries));
+    const ridEntry = entries.find((e) => e.id === "usage-rid-abc-1");
+    const routeEntry = entries.find((e) => e.id === "usage-1796002005002");
+    if (!ridEntry || !routeEntry) {
+      throw new Error("usage 兜底 id 生成不对: " + JSON.stringify(entries.map((e) => e.id)));
+    }
+    for (const entry of [ridEntry, routeEntry]) {
+      if (entry.source !== "usage" || entry.clientStripped !== false || entry.providerInjected !== false ||
+          entry.injectedInfo !== null || entry.status !== "无正文记录（来自用量日志）" ||
+          entry.fullBefore !== "" || entry.fullAfter !== "") {
+        throw new Error("usage 兜底条目字段不符合要求: " + JSON.stringify(entry));
+      }
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 21: MAGPIE_CAMOUFLAGE_DATA_DIR 覆盖与同 id 时 log 优先于 usage
+await runTest("测试 21: MAGPIE_CAMOUFLAGE_DATA_DIR 生效且同 id 时 log 优先不被 usage 覆盖", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-priority-");
+  try {
+    const customDataDir = path.join(tmp, "custom-camo-data");
+    const usagePath = path.join(home, ".config/magpie/usage.jsonl");
+    fs.mkdirSync(customDataDir, { recursive: true });
+    fs.mkdirSync(path.dirname(usagePath), { recursive: true });
+
+    // 预置一条同 id 的 log 来源记录在 history.json 里
+    fs.writeFileSync(path.join(customDataDir, "history.json"), JSON.stringify({
+      version: 1,
+      entries: [{
+        id: "usage-same-1",
+        time: 1796003000000,
+        timestamp: "2026-12-01 14:00:00",
+        model: "deepseek/deepseek-chat",
+        provider: "deepseek",
+        client: "dsh",
+        clientStripped: true,
+        strippedRules: ["我是dsh"],
+        providerInjected: true,
+        injectedInfo: { chars: 10, length: 10, position: "prepend" },
+        status: "双向替换成功",
+        fullBefore: "real-before",
+        fullAfter: "real-after",
+        source: "log"
+      }]
+    }, null, 2));
+
+    // usage.jsonl 里有同 id（rid="same-1" -> "usage-same-1"）的新增行
+    fs.writeFileSync(usagePath, JSON.stringify({
+      route_id: 999,
+      rid: "same-1",
+      t: "2026-12-01T14:00:00.000+08:00",
+      agent: "dsh",
+      provider: "deepseek",
+      model: "deepseek-chat",
+      req: "deepseek/deepseek-chat"
+    }) + "\n");
+
+    const env = baseEnv(home, {
+      MAGPIE_BIN: path.join(tmp, "missing-magpie"),
+      MAGPIE_CAMOUFLAGE_DATA_DIR: customDataDir
+    });
+    await runSyncInfo(pkg, env);
+    const entries = readHistoryEntries(pkg, path);
+    const target = entries.find((e) => e.id === "usage-same-1");
+    if (!target || target.source !== "log" || target.status !== "双向替换成功" || target.fullBefore !== "real-before") {
+      throw new Error("log 来源条目被 usage 覆盖了: " + JSON.stringify(target));
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
   }
 });
 
