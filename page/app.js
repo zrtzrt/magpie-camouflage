@@ -145,11 +145,15 @@
     try {
       const theme = await magpie.ready;
       if (theme && theme.dark !== undefined) {
-        document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
+        const mode = theme.dark ? "dark" : "light";
+        document.documentElement.dataset.theme = mode;
+        document.documentElement.style.colorScheme = mode;
       }
       if (magpie.onTheme) {
         magpie.onTheme((t) => {
-          document.documentElement.dataset.theme = t.dark ? "dark" : "light";
+          const mode = t.dark ? "dark" : "light";
+          document.documentElement.dataset.theme = mode;
+          document.documentElement.style.colorScheme = mode;
         });
       }
 
@@ -1209,7 +1213,9 @@
       if (!data) return;
       const root = document.documentElement;
       if (data.dark !== undefined) {
-        root.dataset.theme = data.dark ? "dark" : "light";
+        const mode = data.dark ? "dark" : "light";
+        root.dataset.theme = mode;
+        root.style.colorScheme = mode;
       }
       if (data.tokens) {
         for (const [k, v] of Object.entries(data.tokens)) {
