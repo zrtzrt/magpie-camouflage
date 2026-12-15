@@ -10,20 +10,22 @@
 // 需要读写本机文件的逻辑一律放在 middleware 之外：scripts/sync-once.mjs、daemon.mjs。
 
 // Magpie 对中间件日志有两道硬限制（internal/middleware/middleware.go）：
-//   1. 每条消息截断到 2000 字符（m.say: len(msg) > 2000 就切掉加 "…"）；
+//   1. m.say: if len(msg) > 2000 { msg = msg[:2000] + "…" } —— 这是 Go 的 len()，
+//      单位是 **UTF-8 字节**，不是字符！一个汉字 3 字节，1800 个汉字 = 5400 字节，
+//      会被拦腰截断成非法 JSON（issue #2 实测：日志里的分片行以 "…" 结尾、解析失败）。
 //   2. m.say 每个中间件每分钟最多 60 行（linesAMinute = 60），超出直接丢弃、无任何提示。
-// 所以「把正文分片打进日志」必须同时守住：单行 ≤ 2000 字符、每分钟总行数 ≤ 60。
+// 所以「把正文分片打进日志」必须同时守住：单行 ≤ 2000 字节、每分钟总行数 ≤ 60。
 // 之前按 64KB 估算、每片 1100 字符、单侧 10 片是错的：桌面端一条 180KB 正文 n=123
 // 只落盘 59 片，正好是 59 片 + 1 条元信息 = 60 行/分钟的上限（issue #2）。
 // 现在的做法：
-//   - 每片尽量装满（CHUNK_BUDGET），同样行数能带更多正文；
+//   - 每片按 JSON 转义后的 UTF-8 字节数装满（CHUNK_BUDGET），同样行数能带更多正文；
 //   - 中间件自己记分钟账本，发之前先算这个分钟还剩几行，按剩余额度决定每条记录保留
 //     多少片（头 + 尾，中间省略）。宁可少存，也绝不发一条「声明了 n 片却发不全」的记录；
 //   - 额度不够时整条放弃，daemon 会退回 usage 记录，而不是留一条永远凑不齐的半成品。
 const RECORD_TAG = "[CAMOUFLAGE_RECORD]:";
 const BODY_TAG = "[CAMOUFLAGE_BODY]:";
-const MAX_LOG_CHARS = 1900; // 单条日志消息的安全上限（Magpie 截断线 2000）
-const CHUNK_BUDGET = 1800; // 每片正文 JSON 转义后的字符上限（加上包装仍 < 2000）
+const MAX_LOG_BYTES = 1900; // 单条日志消息的安全上限（Magpie 按字节截断线 2000）
+const CHUNK_BUDGET = 1700; // 每片正文 JSON 转义后的 UTF-8 字节上限（加上包装仍 < 1900）
 const MAX_BODY_CHARS = 200000; // 单侧正文存档上限，避免历史文件无限膨胀
 const MAX_PARTS_PER_SIDE = 12; // 额度充足时单侧最多保留的片数（约 21KB）
 const LINES_PER_MINUTE = 60; // 与 Magpie internal/middleware.linesAMinute 保持一致
@@ -63,22 +65,35 @@ export function resetLogBudgetForTest() {
   budgetUsed = 0;
 }
 
-/** JSON.stringify 会按这个长度转义单个字符（非 ASCII 原样保留，不转义） */
-function escapeLength(ch) {
+/** JSON.stringify 转义后该字符占用的 UTF-8 字节数（非 ASCII 原样保留，按 UTF-8 计） */
+function escapeBytes(ch) {
   const code = ch.codePointAt(0);
   if (ch === '"' || ch === "\\") return 2;
   if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) return 2;
   if (code < 0x20) return 6;
-  return code > 0xffff ? 2 : 1;
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2;
+  if (code < 0x10000) return 3;
+  return 4; // emoji 等代理对，for...of 迭代的是码点，UTF-8 为 4 字节
 }
 
-/** 按转义后的长度切分正文，代理对（emoji 等）不会被切成两半 */
+/** 字符串的 UTF-8 字节长度（沙箱里没有 TextEncoder，手算） */
+function utf8Bytes(str) {
+  let n = 0;
+  for (const ch of String(str)) {
+    const code = ch.codePointAt(0);
+    n += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+/** 按 JSON 转义后的 UTF-8 字节数切分正文，代理对（emoji 等）不会被切成两半 */
 function splitBody(text, budget) {
   const parts = [];
   let current = "";
   let used = 0;
   for (const ch of text) {
-    const cost = escapeLength(ch);
+    const cost = escapeBytes(ch);
     if (used + cost > budget && current) {
       parts.push(current);
       current = "";
@@ -159,13 +174,26 @@ function planCaps(beforeCount, afterCount, sameBody, allowed) {
 }
 
 /**
+ * 元信息行必须自己也在 1900 字节以内，否则会被 Magpie 截成非法 JSON，
+ * daemon 永远等不到这条记录的 meta。strippedRules 可能很长，超限时先牺牲它。
+ */
+function buildMetaLine(meta) {
+  let line = RECORD_TAG + JSON.stringify(meta);
+  if (utf8Bytes(line) <= MAX_LOG_BYTES) return line;
+  const slim = Object.assign({}, meta, { strippedRules: [], metaTrimmed: true });
+  line = RECORD_TAG + JSON.stringify(slim);
+  if (utf8Bytes(line) <= MAX_LOG_BYTES) return line;
+  return null;
+}
+
+/**
  * 把一条记录写进日志：短的一行写完；长的一行元信息 + 若干正文分片。
  * 所有输出都经过分钟账本，保证「元信息声明的片数 = 实际发出的片数」。
  */
 function emitRecord(meta, before, after) {
   const inline = Object.assign({}, meta, { fullBefore: before, fullAfter: after });
   const oneLine = RECORD_TAG + JSON.stringify(inline);
-  if (oneLine.length <= MAX_LOG_CHARS) {
+  if (utf8Bytes(oneLine) <= MAX_LOG_BYTES) {
     return emitLine(oneLine);
   }
 
@@ -192,7 +220,9 @@ function emitRecord(meta, before, after) {
   meta.bodyParts = { before: beforeParts.length, after: afterParts.length };
   // 直通请求的 before/after 往往一模一样：只发一份分片，daemon 侧复制即可。
   if (sameBody) meta.bodySame = true;
-  if (!emitLine(RECORD_TAG + JSON.stringify(meta))) return false;
+  const metaLine = buildMetaLine(meta);
+  if (!metaLine) return false; // 元信息本身超长：整条放弃，不发没有 meta 的孤儿分片
+  if (!emitLine(metaLine)) return false;
 
   const emitParts = (kind, parts) => {
     for (let i = 0; i < parts.length; i++) {

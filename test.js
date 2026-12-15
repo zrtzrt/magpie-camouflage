@@ -709,13 +709,14 @@ await runTest("测试 21: MAGPIE_CAMOUFLAGE_DATA_DIR 生效且同 id 时 log 优
   }
 });
 
-// 测试 22: 超长正文必须拆成多行分片 —— Magpie 把单条日志消息截断到约 2000 字符，
-// 整条 JSON 打一行会被切断，daemon 只能解析失败（issue #2 的根因）。
-await runTest("测试 22: 超长正文按分片输出且每行都在截断线以内", async () => {
+// 测试 22: 超长正文必须拆成多行分片 —— Magpie 的截断线是 2000 **字节**
+// （Go 的 len(msg)，中文一字 3 字节），整条 JSON 打一行会被切成非法 JSON（issue #2）。
+await runTest("测试 22: 超长正文按分片输出且每行都在字节截断线以内", async () => {
   resetLogBudgetForTest();
-  // 单条记录最多 6 行（1 元信息 + 5 分片）：这里取 2 + 3 片，正好在额度内完整往返。
-  const before = "前缀".repeat(1500);
-  const after = "x".repeat(4000) + "\n" + "y".repeat(800);
+  // 单条记录最多 6 行（1 元信息 + 5 分片）：before 500 个汉字 = 1500 字节（1 片），
+  // after 2000 个 ASCII 字节（2 片），共 3 片，在额度内完整往返。
+  const before = "前".repeat(500);
+  const after = "x".repeat(2000);
   const lines = [];
   const originalError = console.error;
   console.error = (...args) => { lines.push(args.map((a) => String(a)).join(" ")); };
@@ -740,11 +741,14 @@ await runTest("测试 22: 超长正文按分片输出且每行都在截断线以
   }
 
   if (lines.length < 3) throw new Error("长正文没有被拆分，实际输出 " + lines.length + " 行");
-  const maxLen = Math.max(...lines.map((l) => l.length));
-  if (maxLen > 2000) throw new Error("单行 " + maxLen + " 字符，超过 Magpie 的 2000 字符截断线");
+  const maxBytes = Math.max(...lines.map((l) => Buffer.byteLength(l, "utf8")));
+  if (maxBytes > 2000) throw new Error("单行 " + maxBytes + " 字节，超过 Magpie 的 2000 字节截断线");
 
-  // 模拟 Magpie 的 2000 字符截断：分片行必须原样存活并能拼回原文
-  const kept = lines.map((l) => l.slice(0, 2000));
+  // 模拟 Magpie m.say 的 2000 字节截断：分片行必须原样存活并能拼回原文
+  const kept = lines.map((l) => {
+    const buf = Buffer.from(l, "utf8");
+    return buf.length > 2000 ? buf.subarray(0, 2000).toString("utf8") + "…" : l;
+  });
   const metaLine = kept.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
   if (!metaLine) throw new Error("缺少记录元信息行");
   const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
@@ -885,8 +889,8 @@ await runTest("测试 25: 超长正文分片有行数与行长上限，截断后
   const after = "提示".repeat(30000);
   const lines = emitLines(baseEntry("req-cap-1", before, after));
   if (lines.length > 60) throw new Error("单条记录就输出了 " + lines.length + " 行，超过每分钟 60 行上限");
-  const longest = Math.max(...lines.map((l) => l.length));
-  if (longest > 2000) throw new Error("单行 " + longest + " 字符，会被 Magpie 截断");
+  const longest = Math.max(...lines.map((l) => Buffer.byteLength(l, "utf8")));
+  if (longest > 2000) throw new Error("单行 " + longest + " 字节，会被 Magpie 截断");
   const parsed = parseParts(lines);
   if (parsed.meta.bodyParts.before > 12 || parsed.meta.bodyParts.after > 12) {
     throw new Error("单侧分片数未封顶: " + JSON.stringify(parsed.meta.bodyParts));
