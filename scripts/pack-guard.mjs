@@ -13,6 +13,7 @@ export const GENERATED = [
   { file: "page/real-providers.js", placeholder: "window.REAL_PROVIDERS = [];\n" },
   { file: "page/real-clients.js", placeholder: "window.REAL_CLIENTS = [];\n" },
   { file: "page/real-sessions.js", placeholder: "window.REAL_SESSIONS = [];\n" },
+  { file: "page/history-sessions.js", placeholder: "window.HISTORY_SESSIONS = [];\n" },
   { file: "page/history-data.js", placeholder: "window.CAMOUFLAGE_HISTORY = [];\n" }
 ];
 

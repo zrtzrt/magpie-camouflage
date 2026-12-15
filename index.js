@@ -9,6 +9,79 @@
 // 所以 node:fs / node:path / node:child_process / node:url 之类的导入会让整个中间件加载失败（issue #1）。
 // 需要读写本机文件的逻辑一律放在 middleware 之外：scripts/sync-once.mjs、daemon.mjs。
 
+// Magpie 会把日志的每条消息截断到约 2000 字符（实测 app.log 单行最长 2061，含 58
+// 字符的日期/来源前缀，尾部补 "…"）。整条记录打一行时，正文一长就被切成残片，
+// daemon 只能 JSON Parse error，历史记录于是退化成 usage 兜底（"无正文记录"），
+// 页面上就读不到提示词了 —— issue #2。
+// 处理办法：短记录仍然一行；长记录拆成一条元信息 + 若干正文分片，每片都远低于
+// 截断阈值，由 daemon 按 id 重新拼回。
+const RECORD_TAG = "[CAMOUFLAGE_RECORD]:";
+const BODY_TAG = "[CAMOUFLAGE_BODY]:";
+const MAX_LOG_CHARS = 1500; // 单条日志消息的安全上限（截断线约 2000）
+const CHUNK_BUDGET = 1100; // 每片正文 JSON 转义后的字符上限
+const MAX_BODY_CHARS = 200000; // 单侧正文存档上限，避免历史文件无限膨胀
+
+/** JSON.stringify 会按这个长度转义单个字符（非 ASCII 原样保留，不转义） */
+function escapeLength(ch) {
+  const code = ch.codePointAt(0);
+  if (ch === '"' || ch === "\\") return 2;
+  if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) return 2;
+  if (code < 0x20) return 6;
+  return code > 0xffff ? 2 : 1;
+}
+
+/** 按转义后的长度切分正文，代理对（emoji 等）不会被切成两半 */
+function splitBody(text, budget) {
+  const parts = [];
+  let current = "";
+  let used = 0;
+  for (const ch of text) {
+    const cost = escapeLength(ch);
+    if (used + cost > budget && current) {
+      parts.push(current);
+      current = "";
+      used = 0;
+    }
+    current += ch;
+    used += cost;
+  }
+  if (current || parts.length === 0) parts.push(current);
+  return parts;
+}
+
+/** 单侧正文存档：超长时保留头部并标记，避免 history.json / 页面被撑爆 */
+function clipBody(text) {
+  if (typeof text !== "string") return { text: "", clipped: false };
+  if (text.length <= MAX_BODY_CHARS) return { text: text, clipped: false };
+  return { text: text.slice(0, MAX_BODY_CHARS), clipped: true };
+}
+
+/** 把一条记录写进日志：短的一行写完，长的一行元信息 + 多行正文分片 */
+function emitRecord(meta, before, after) {
+  const beforeParts = splitBody(before, CHUNK_BUDGET);
+  const afterParts = splitBody(after, CHUNK_BUDGET);
+
+  const inline = Object.assign({}, meta, { fullBefore: before, fullAfter: after });
+  const oneLine = RECORD_TAG + JSON.stringify(inline);
+  if (oneLine.length <= MAX_LOG_CHARS) {
+    console.error(oneLine);
+    return;
+  }
+
+  meta.bodyParts = { before: beforeParts.length, after: afterParts.length };
+  console.error(RECORD_TAG + JSON.stringify(meta));
+
+  const emitParts = (kind, parts) => {
+    for (let i = 0; i < parts.length; i++) {
+      console.error(
+        BODY_TAG + JSON.stringify({ id: meta.id, k: kind, i: i, n: parts.length, d: parts[i] })
+      );
+    }
+  };
+  emitParts("b", beforeParts);
+  emitParts("a", afterParts);
+}
+
 /**
  * 记录一次网关替换调用历史
  */
@@ -19,9 +92,15 @@ export function recordHistory(entry, options) {
       return;
     }
 
-    if (typeof console !== "undefined" && console.error) {
-      console.error("[CAMOUFLAGE_RECORD]:" + JSON.stringify(entry));
-    }
+    if (typeof console === "undefined" || !console.error) return;
+
+    const before = clipBody(entry.fullBefore);
+    const after = clipBody(entry.fullAfter);
+    const meta = Object.assign({}, entry, { fullBefore: "", fullAfter: "" });
+    if (before.clipped || after.clipped) meta.bodiesTruncated = true;
+    if (!meta.id) meta.id = "req-" + (meta.time || Date.now());
+
+    emitRecord(meta, before.text, after.text);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {
       console.error("[Camouflage History Error]:", err?.message || String(err));
@@ -376,4 +455,3 @@ export function onRequest(body, ctx) {
 
   return body;
 }
-

@@ -72,6 +72,7 @@ magpie plugin add magpie-camouflage
 
 - npm 包里的 `page/real-*.js` 是空占位，真实账号在写入前已脱敏（邮箱 `ab***@example.com`、手机 `138****8000`、昵称 `张***`）。
 - 安装包内置参考会话模板（`page/builtin-sessions.js`，不含个人敏感信息）；真实会话由本机 `REAL_SESSIONS` 覆盖（优先），内置模板用于无本机会话时兜底。安装包另带 `page/builtin-sessions.js` 内置参考会话模板：当本机 `REAL_SESSIONS` 为空时，「客户端/供应商 → 提取内容」下拉仍可用；真实会话数据始终优先于内置模板。
+- 供应商/客户端弹窗里的「从真实会话历史获取提示词」下拉来自本机 `page/history-sessions.js`：由 daemon 从历史正文里挑出每个客户端最近的真实提示词生成，随 npm 包发布时是空占位。
 - 打开伪装页面时，Magpie 页面宿主（`main: host.cjs`）会自动拉起并守护 `daemon.mjs`；daemon 启动时会先加载包外持久化历史，再扫描所有候选日志（含 `*.log`）把已有的 `[CAMOUFLAGE_RECORD]` **自动回填**到历史（无正文日志时自动用 `usage.jsonl` 兜底），随后每 1.5 秒增量同步——无需手动运行任何命令。`node scripts/sync-once.mjs` 仅作为可选的诊断/手动补跑入口（`npm i` / `bun add` 时也会由 `postinstall` 执行；`magpie plugin add` 带 `--ignore-scripts` 时同样无需手动补跑）。如需禁用 daemon 可设 `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1`。
 - **包外持久化路径**：历史记录真相保存在包外的 `<dataDir>/history.json`（优先读取 `MAGPIE_CAMOUFLAGE_DATA_DIR`，否则为 `<configDir>/camouflage`，默认 `~/.config/magpie/camouflage/history.json`），`page/history-data.js` 仅作为页面渲染缓存。更新或重装插件不会丢失历史；如需彻底清空，执行 `rm -rf ~/.config/magpie/camouflage`（或对应的 `MAGPIE_CAMOUFLAGE_DATA_DIR` 目录）即可。
 - 中间件（`index.js`）运行在 magpie 的沙箱里，没有 `fs`/`process`，也不允许导入 `node:` 内置模块，所以生成数据不放在中间件里做。
@@ -84,6 +85,8 @@ magpie plugin add magpie-camouflage
 1. **环境变量覆盖（最高优先级）**：`MAGPIE_CAMOUFLAGE_DATA_DIR`（包外持久化目录）、`MAGPIE_LOG_PATH`（`app.log` 完整路径）、`MAGPIE_CONFIG_DIR`、`MAGPIE_CACHE_DIR`；`MAGPIE_BIN` 可指定 magpie 可执行文件。
 2. **调用 Magpie CLI**：`magpie log --path` 获取日志路径；`magpie data` 的 `files:` / `cache:` 两行获取配置与缓存目录。
 3. **按 Magpie appdir 规则兜底**：配置目录为 `$XDG_CONFIG_HOME/magpie`（仅绝对路径）否则 `~/.config/magpie`；缓存目录为 `$XDG_CACHE_HOME/magpie`（仅绝对路径）否则 `~/.cache/magpie`。日志目录会自动扫描 `<configDir>/logs/*.log`、`$XDG_STATE_HOME/magpie/*.log`、`~/Library/Logs/magpie/*.log`、`~/.local/state/magpie/*.log` 与 Windows `%LOCALAPPDATA%\magpie\logs`。
+
+**长正文怎么存**：Magpie 会把单条日志消息截断到约 2000 字符（`app.log` 实测最长行 2061，含时间戳前缀，尾部补“…”）。几十 KB 的系统提示词如果整条 JSON 打一行，必然被切断、daemon 解析失败，历史记录就只剩“无正文记录（来自用量日志）”。所以中间件把长记录拆成一条 `[CAMOUFLAGE_RECORD]` 元信息（正文留空、带 `bodyParts` 分片计数）加多条 `[CAMOUFLAGE_BODY]` 分片（每行 ≤1500 字符），daemon 按 id 收齐后拼回原文，再写入 `history.json`（issue #2）。单侧正文最多存 200000 字符，超长部分会被截断并标记 `bodiesTruncated`。
 
 容器/非 macOS 环境常见问题：镜像里没有 `$HOME/Library/Logs/magpie`，或手动创建的 `app.log` 是空文件。此时插件会自动扫描全部候选日志与 `*.log`，并在无正文日志时回退到 `usage.jsonl`；如需指定真实日志路径，也可在容器内执行 `magpie log --path`，设置 `MAGPIE_BIN=/path/to/magpie` 或 `MAGPIE_LOG_PATH=/path/to/app.log`。可选诊断：运行 `node scripts/sync-once.mjs` 会打印解析结果并手动补跑一次，例如：
 

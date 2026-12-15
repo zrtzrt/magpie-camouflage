@@ -2,7 +2,7 @@
 
 // index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
 // （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
-const { onRequest } = await import('./index.js');
+const { onRequest, recordHistory } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
 
@@ -707,6 +707,134 @@ await runTest("测试 21: MAGPIE_CAMOUFLAGE_DATA_DIR 生效且同 id 时 log 优
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
   }
+});
+
+// 测试 22: 超长正文必须拆成多行分片 —— Magpie 把单条日志消息截断到约 2000 字符，
+// 整条 JSON 打一行会被切断，daemon 只能解析失败（issue #2 的根因）。
+await runTest("测试 22: 超长正文按分片输出且每行都在截断线以内", async () => {
+  const before = "前缀".repeat(2000);
+  const after = "x".repeat(5000) + "\n" + "y".repeat(1000);
+  const lines = [];
+  const originalError = console.error;
+  console.error = (...args) => { lines.push(args.map((a) => String(a)).join(" ")); };
+  try {
+    recordHistory({
+      id: "req-long-1",
+      time: 1796005000000,
+      timestamp: "2026-12-01 14:30:00",
+      model: "deepseek/deepseek-chat",
+      provider: "deepseek",
+      client: "dsh",
+      clientStripped: false,
+      strippedRules: [],
+      providerInjected: false,
+      injectedInfo: null,
+      status: "长正文记录",
+      fullBefore: before,
+      fullAfter: after
+    });
+  } finally {
+    console.error = originalError;
+  }
+
+  if (lines.length < 3) throw new Error("长正文没有被拆分，实际输出 " + lines.length + " 行");
+  const maxLen = Math.max(...lines.map((l) => l.length));
+  if (maxLen > 1500) throw new Error("单行 " + maxLen + " 字符，超过安全上限 1500");
+
+  // 模拟 Magpie 的 2000 字符截断：分片行必须原样存活并能拼回原文
+  const kept = lines.map((l) => l.slice(0, 2000));
+  const metaLine = kept.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+  if (!metaLine) throw new Error("缺少记录元信息行");
+  const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+  if (!meta.bodyParts || !meta.bodyParts.before || !meta.bodyParts.after) {
+    throw new Error("元信息行缺少 bodyParts 分片计数: " + JSON.stringify(meta.bodyParts));
+  }
+
+  const parts = { b: [], a: [] };
+  for (const line of kept) {
+    const i = line.indexOf("[CAMOUFLAGE_BODY]:");
+    if (i === -1) continue;
+    const chunk = JSON.parse(line.slice(i + "[CAMOUFLAGE_BODY]:".length));
+    parts[chunk.k][chunk.i] = chunk.d;
+  }
+  if (parts.b.join("") !== before) throw new Error("fullBefore 分片拼不回原文");
+  if (parts.a.join("") !== after) throw new Error("fullAfter 分片拼不回原文");
+});
+
+// 测试 23: daemon 侧把 [CAMOUFLAGE_BODY] 分片重组回完整正文，并据此生成会话下拉数据。
+await runTest("测试 23: daemon 重组分片正文并生成 history-sessions.js", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-chunk-");
+  try {
+    const before = "系统提示词A".repeat(600);
+    const after = "系统提示词B".repeat(600) + "\n尾";
+    const meta = {
+      id: "req-chunk-1",
+      time: 1796006000000,
+      timestamp: "2026-12-01 15:00:00",
+      model: "deepseek/deepseek-chat",
+      provider: "deepseek",
+      client: "dsh",
+      clientStripped: false,
+      strippedRules: [],
+      providerInjected: true,
+      injectedInfo: { chars: 3, length: 3, position: "prepend" },
+      status: "供应商提示词附加成功",
+      fullBefore: "",
+      fullAfter: ""
+    };
+    const chunkLine = (k, i, n, d) => "[CAMOUFLAGE_BODY]:" + JSON.stringify({ id: meta.id, k: k, i: i, n: n, d: d });
+    const beforeParts = [before.slice(0, 1000), before.slice(1000, 2000), before.slice(2000)];
+    const afterParts = [after.slice(0, 1000), after.slice(1000, 2000), after.slice(2000, 3000), after.slice(3000)];
+    const lines = [
+      "[CAMOUFLAGE_RECORD]:" + JSON.stringify({ ...meta, bodyParts: { before: beforeParts.length, after: afterParts.length } }),
+      ...beforeParts.map((d, i) => chunkLine("b", i, beforeParts.length, d)),
+      ...afterParts.map((d, i) => chunkLine("a", i, afterParts.length, d))
+    ];
+    fs.mkdirSync(path.join(home, "Library/Logs/magpie"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "Library/Logs/magpie/app.log"),
+      lines.map((l) => "2026/12/01 15:00:00 middleware /x [error]: " + l).join("\n") + "\n"
+    );
+
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    await runSyncInfo(pkg, env);
+
+    const entries = readHistoryEntries(pkg, path);
+    const entry = entries.find((e) => e.id === "req-chunk-1");
+    if (!entry) throw new Error("分片记录未入库，得到: " + JSON.stringify(entries.map((e) => e.id)));
+    if (entry.fullBefore !== before) {
+      throw new Error("fullBefore 重组不完整: " + String(entry.fullBefore || "").length + " != " + before.length);
+    }
+    if (entry.fullAfter !== after) throw new Error("fullAfter 重组不完整");
+    if (entry.bodyParts) throw new Error("入库条目不应保留 bodyParts 字段");
+
+    const sessionsFile = path.join(pkg, "page/history-sessions.js");
+    if (!fs.existsSync(sessionsFile)) throw new Error("未生成 page/history-sessions.js");
+    const m = fs.readFileSync(sessionsFile, "utf8").match(/window\.HISTORY_SESSIONS\s*=\s*(\[[\s\S]*\]);/);
+    if (!m) throw new Error("history-sessions.js 格式不对");
+    const sessions = JSON.parse(m[1]);
+    const dsh = sessions.find((s) => s.agent === "dsh");
+    if (!dsh || dsh.fullPrompt !== before) {
+      throw new Error("会话下拉数据不正确: " + JSON.stringify(sessions.map((s) => s.agent)));
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 24: 保存提示必须在 closeProviderModal() 之前留住 id（否则显示「null」），
+// 并且保存失败要显性提示，不能吞掉 Magpie 的限流/超限错误。
+await runTest("测试 24: 供应商保存提示不再出现 null，保存失败有可见提示", async () => {
+  const appSrc = fs.readFileSync(new URL("./page/app.js", import.meta.url), "utf8");
+  const staleToast = "已保存「" + "${activeProviderId}」附加提示词";
+  if (appSrc.includes(staleToast)) {
+    throw new Error("保存提示仍在 closeProviderModal() 之后引用 activeProviderId，会显示「null」");
+  }
+  if (!appSrc.includes("const pid = activeProviderId;")) {
+    throw new Error("保存时未先留住 activeProviderId");
+  }
+  if (!appSrc.includes("保存失败")) throw new Error("保存失败没有可见提示");
+  if (!appSrc.includes("once a second")) throw new Error("未处理 Magpie 每秒一次写入的限流");
 });
 
 console.log("\n🎉 全解耦架构单元测试全部通过！");

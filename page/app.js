@@ -43,11 +43,14 @@
     }
   ];
 
-  function mergeSessions(realList, builtinList) {
+  // 依次合入：本机真实会话 -> 历史记录提炼的会话 -> 内置参考会话。
+  // 只有最后一份（内置参考）按 agent 去重，避免它盖掉真实数据。
+  function mergeSessions(...lists) {
     const merged = [];
     const seenIds = new Set();
     const seenAgents = new Set();
-    const append = (list, dedupByAgent) => {
+    lists.forEach((list, index) => {
+      const dedupByAgent = index === lists.length - 1;
       for (const s of (Array.isArray(list) ? list : [])) {
         if (!s) continue;
         const id = s.id ? String(s.id) : "";
@@ -58,15 +61,13 @@
         if (agent) seenAgents.add(agent);
         merged.push(s);
       }
-    };
-    append(realList, false);
-    append(builtinList, true);
+    });
     return merged;
   }
 
   let providersList = (window.REAL_PROVIDERS && window.REAL_PROVIDERS.length) ? [...window.REAL_PROVIDERS] : [];
   let clientsList = (window.REAL_CLIENTS && window.REAL_CLIENTS.length) ? [...window.REAL_CLIENTS] : [...DEFAULT_CLIENTS];
-  let sessionsList = mergeSessions(window.REAL_SESSIONS, window.BUILTIN_SESSIONS);
+  let sessionsList = mergeSessions(window.REAL_SESSIONS, window.HISTORY_SESSIONS, window.BUILTIN_SESSIONS);
   let historyList = (window.CAMOUFLAGE_HISTORY && window.CAMOUFLAGE_HISTORY.length) ? [...window.CAMOUFLAGE_HISTORY] : [];
 
   function renderIcon(key, fallbackIcon) {
@@ -124,20 +125,45 @@
     return user;
   }
 
-  // 保存配置至 Magpie 宿主并同步
+  // 保存配置至 Magpie 宿主并同步；返回是否真的写进去了。
+  // Magpie 侧限制：页面每秒最多写一次配置（超了回 429），请求体上限 64KB。
+  // 这些错误以前被吞掉、照样弹「已保存」，用户看到的就是「无法保存附加提示词」（issue #2）。
   async function saveOptions(toastMsg) {
-    if (globalThis.magpie && magpie.options && magpie.options.set) {
-      try {
-        const saved = await magpie.options.set(options);
-        if (saved && typeof saved === "object") {
-          options = saved;
+    const bridge = globalThis.magpie && magpie.options && magpie.options.set ? magpie.options : null;
+    if (!bridge) {
+      renderAll();
+      showToast("保存失败：当前环境不支持写入配置（magpie.options 不可用）");
+      return false;
+    }
+
+    let saved = null;
+    try {
+      saved = await bridge.set(options);
+    } catch (err) {
+      const reason = String((err && err.message) || err);
+      if (/once a second|too many|429/i.test(reason)) {
+        // 一秒内第二次写入：等过限流窗口再重试一次，别把用户的操作丢掉
+        await new Promise((resolve) => setTimeout(resolve, 1100));
+        try {
+          saved = await bridge.set(options);
+        } catch (retryErr) {
+          console.error("[Camouflage] Save options error:", retryErr);
+          renderAll();
+          showToast(`保存失败：${String((retryErr && retryErr.message) || retryErr)}`);
+          return false;
         }
-      } catch (e) {
-        console.error("[Camouflage] Save options error:", e);
+      } else {
+        console.error("[Camouflage] Save options error:", err);
+        renderAll();
+        showToast(`保存失败：${reason}`);
+        return false;
       }
     }
+
+    if (saved && typeof saved === "object") options = saved;
     renderAll();
     if (toastMsg) showToast(toastMsg);
+    return true;
   }
 
   // 2. 初始化 Magpie Bridge 通信
@@ -884,34 +910,40 @@
 
   $("btn-clear-provider-config").addEventListener("click", async () => {
     if (!activeProviderId) return;
+    // closeProviderModal() 会把 activeProviderId 置空，先留住 id 与显示名
     const targetId = activeProviderId;
+    const targetName = (providersList.find((p) => p.id === targetId) || {}).name || targetId;
     delete options.providers[targetId];
     $("provider-target-prompt").value = "";
     $("provider-target-len").textContent = "0 字符";
     closeProviderModal();
-    await saveOptions(`已清空「${targetId}」附加规则`);
+    await saveOptions(`已清空「${targetName}」附加规则`);
   });
 
   $("btn-save-provider-modal").addEventListener("click", () => {
     if (!activeProviderId) return;
+    // 先取 id 与显示名：closeProviderModal() 会把 activeProviderId 置 null，
+    // 直接用它拼提示就会变成「已保存「null」附加提示词」（issue #2 截图）。
+    const pid = activeProviderId;
+    const provName = (providersList.find((p) => p.id === pid) || {}).name || pid;
     const prompt = $("provider-target-prompt").value.trim();
     const pos = $("provider-position").value || "prepend";
 
     if (!prompt) {
-      delete options.providers[activeProviderId];
+      delete options.providers[pid];
       closeProviderModal();
-      saveOptions(`已清空「${activeProviderId}」配置（内容为空）`);
+      saveOptions(`已清空「${provName}」配置（内容为空）`);
       return;
     }
 
-    options.providers[activeProviderId] = {
+    options.providers[pid] = {
       enabled: true,
       prompt: prompt,
       position: pos
     };
 
     closeProviderModal();
-    saveOptions(`已保存「${activeProviderId}」附加提示词`);
+    saveOptions(`已保存「${provName}」附加提示词`);
   });
 
   $("btnCloseProviderModal").addEventListener("click", closeProviderModal);

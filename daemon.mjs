@@ -351,10 +351,14 @@ function reportAppLogStatus() {
 const HISTORY_JS_PATH = path.join(__dirname, "page/history-data.js");
 const REAL_PROVIDERS_JS_PATH = path.join(__dirname, "page/real-providers.js");
 const REAL_CLIENTS_JS_PATH = path.join(__dirname, "page/real-clients.js");
+const HISTORY_SESSIONS_JS_PATH = path.join(__dirname, "page/history-sessions.js");
 
 const MAX_HISTORY = 50;
 const MAX_DIFF_BYTES = 8 * 1024 * 1024;
 const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+// 页面「从真实会话历史获取提示词」的下拉：每个客户端留几条最近的真实提示词
+const MAX_SESSIONS_PER_CLIENT = 3;
+const MAX_SESSION_PROMPT_CHARS = 60000;
 
 function createTailState(filePath) {
   let offset = 0;
@@ -570,6 +574,42 @@ function loadHistoryList() {
   }
 }
 
+/**
+ * 从历史正文里提炼「真实会话提示词」，供页面「从真实会话历史获取提示词」下拉使用。
+ * 没有正文的条目（usage 兜底）跳过，因此修好分片解析后这个下拉才有内容。
+ */
+function syncHistorySessions(list) {
+  try {
+    const byClient = new Map();
+    for (const h of list) {
+      const client = String((h && h.client) || "").toLowerCase();
+      if (!client || client === "default" || client === "unknown") continue;
+      const prompt = typeof h.fullBefore === "string" ? h.fullBefore : "";
+      if (!prompt.trim()) continue;
+      const arr = byClient.get(client) || [];
+      if (arr.length >= MAX_SESSIONS_PER_CLIENT) continue;
+      if (arr.some((s) => s.fullPrompt === prompt)) continue;
+      arr.push({
+        id: "history-" + client + "-" + (arr.length + 1),
+        name: client + " 真实会话 " + (arr.length + 1),
+        agent: client,
+        model: h.model || "",
+        source: "历史记录 " + (h.timestamp || ""),
+        time: h.time || 0,
+        fullPrompt: prompt.slice(0, MAX_SESSION_PROMPT_CHARS)
+      });
+      byClient.set(client, arr);
+    }
+
+    const sessions = [];
+    for (const arr of byClient.values()) sessions.push(...arr);
+    const content = `// history-sessions.js - 从本机真实历史记录提取的提示词（打包时置空）\nwindow.HISTORY_SESSIONS = ${JSON.stringify(sessions, null, 2)};\n`;
+    writeIfChanged(HISTORY_SESSIONS_JS_PATH, content);
+  } catch (e) {
+    console.error("[Daemon] Error syncing history sessions:", e.message);
+  }
+}
+
 function saveHistoryList(list) {
   const opts = readPluginOptions();
   const clearedAt = opts.historyClearedAt || 0;
@@ -581,6 +621,10 @@ function saveHistoryList(list) {
   // 2) 渲染页面读取的生成物（包内可随时由 history.json 重建）。
   const content = `// 自动生成的伪装历史记录 (最新 ${normalized.length} 条)\nwindow.CAMOUFLAGE_HISTORY = ${JSON.stringify(normalized, null, 2)};\n`;
   writeIfChanged(HISTORY_JS_PATH, content);
+
+  // 3) 页面「从真实会话历史获取提示词」下拉的数据源。
+  syncHistorySessions(normalized);
+
   return normalized;
 }
 
@@ -750,70 +794,183 @@ function getOrCreateLogTailState(filePath, startAtEnd = false) {
   return state;
 }
 
-/** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] 解析进历史列表；返回解析到的记录条数。 */
+// Magpie 把单条日志消息截断到约 2000 字符（app.log 实测最长行 2061，含前缀，尾部补
+// "…"）。中间件于是把长正文拆成 [CAMOUFLAGE_BODY] 分片输出，这里按 id 收齐再拼回正文
+// —— 否则整条 JSON 被切断，历史记录只剩 usage 兜底，页面上读不到提示词（issue #2）。
+const RECORD_TAG = "[CAMOUFLAGE_RECORD]:";
+const BODY_TAG = "[CAMOUFLAGE_BODY]:";
+const PENDING_TTL_MS = 120000;
+const MAX_BODY_CHARS = 200000;
+
+const pendingBodies = new Map();
+let parseFailCount = 0;
+let lastParseFailLogAt = 0;
+
+/** 解析失败不再每行刷屏：同一类错误 30 秒最多报一次，并带上累计次数。 */
+function noteParseFailure(err) {
+  parseFailCount++;
+  const now = Date.now();
+  if (now - lastParseFailLogAt < 30000) return;
+  lastParseFailLogAt = now;
+  console.error(
+    "[Daemon] Failed to parse CAMOUFLAGE_RECORD:",
+    (err && err.message) || String(err),
+    "(近 30 秒 " + parseFailCount + " 次)"
+  );
+  parseFailCount = 0;
+}
+
+function pendingEntry(id) {
+  let entry = pendingBodies.get(id);
+  if (!entry) {
+    entry = { meta: null, got: { b: new Map(), a: new Map() }, need: { b: 0, a: 0 }, at: Date.now() };
+    pendingBodies.set(id, entry);
+  }
+  entry.at = Date.now();
+  return entry;
+}
+
+function pendingComplete(entry) {
+  if (!entry.meta) return false;
+  return entry.got.b.size >= entry.need.b && entry.got.a.size >= entry.need.a;
+}
+
+function joinParts(map) {
+  return Array.from(map.entries())
+    .sort((x, y) => x[0] - y[0])
+    .map((x) => x[1])
+    .join("");
+}
+
+/** 收齐（或超时）后拼回正文，返回可入库的记录 */
+function finishPending(id, entry) {
+  pendingBodies.delete(id);
+  if (!entry.meta) return null;
+  const item = { ...entry.meta };
+  delete item.bodyParts;
+  item.fullBefore = joinParts(entry.got.b).slice(0, MAX_BODY_CHARS);
+  item.fullAfter = joinParts(entry.got.a).slice(0, MAX_BODY_CHARS);
+  return item;
+}
+
+/** 规范化并合并一条记录进历史列表；返回是否入库。 */
+function applyRecord(item, list) {
+  if (!item || typeof item !== "object") return false;
+  if (!item.id) item.id = "log-" + (item.time || Date.now());
+
+  // 规范化 strippedRules 为纯字符串数组
+  if (Array.isArray(item.strippedRules)) {
+    item.strippedRules = item.strippedRules
+      .map((r) => (typeof r === "string" ? r : r.pattern || r.rule || JSON.stringify(r)))
+      .filter(Boolean);
+  }
+
+  // 规范化 injectedInfo
+  if (item.providerInjected && item.injectedInfo) {
+    const c = item.injectedInfo.chars || item.injectedInfo.length || 0;
+    item.injectedInfo.chars = c;
+    item.injectedInfo.length = c;
+  } else {
+    item.injectedInfo = null;
+    item.providerInjected = false;
+  }
+
+  // 解析路由组 -> 转换为真实供应商，彻底不显示路由组
+  const model = item.model || "";
+  let gInfo = null;
+  if (model.startsWith("group/") || item.provider === "group") {
+    const gId = model.startsWith("group/") ? model.slice(6) : "deepseek-v4.1-flash";
+    gInfo = getRoutingGroupInfo(gId);
+    if (item.provider === "group" || !item.provider) {
+      item.provider = gInfo?.members?.[0] || item.provider || "";
+    }
+  }
+  delete item.routingGroup;
+  item.source = "log";
+
+  const existingIdx = list.findIndex(
+    (h) => h.id === item.id ||
+      (h.source === "usage" && Math.abs(Number(h.time || 0) - Number(item.time || 0)) < 3500 && h.client === item.client)
+  );
+
+  if (existingIdx !== -1) {
+    const resolvedProvider = (item.provider && item.provider !== "group")
+      ? item.provider
+      : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (gInfo?.members?.[0] || ""));
+    list[existingIdx] = {
+      ...list[existingIdx],
+      ...item,
+      provider: resolvedProvider
+    };
+    delete list[existingIdx].routingGroup;
+  } else {
+    list.unshift(item);
+  }
+  return true;
+}
+
+/** 把一段 app.log 文本里的 [CAMOUFLAGE_RECORD] / [CAMOUFLAGE_BODY] 解析进历史列表；返回入库的记录条数。 */
 function ingestLogText(text, list) {
   let updatedCount = 0;
 
   for (const line of text.split("\n")) {
-    const idx = line.indexOf("[CAMOUFLAGE_RECORD]:");
-    if (idx === -1) continue;
-    const jsonStr = line.slice(idx + "[CAMOUFLAGE_RECORD]:".length).trim();
-    try {
-      const item = JSON.parse(jsonStr);
-      if (!item.id) item.id = "log-" + (item.time || Date.now());
-
-      // 规范化 strippedRules 为纯字符串数组
-      if (Array.isArray(item.strippedRules)) {
-        item.strippedRules = item.strippedRules
-          .map((r) => (typeof r === "string" ? r : r.pattern || r.rule || JSON.stringify(r)))
-          .filter(Boolean);
-      }
-
-      // 规范化 injectedInfo
-      if (item.providerInjected && item.injectedInfo) {
-        const c = item.injectedInfo.chars || item.injectedInfo.length || 0;
-        item.injectedInfo.chars = c;
-        item.injectedInfo.length = c;
-      } else {
-        item.injectedInfo = null;
-        item.providerInjected = false;
-      }
-
-      // 解析路由组 -> 转换为真实供应商，彻底不显示路由组
-      const model = item.model || "";
-      let gInfo = null;
-      if (model.startsWith("group/") || item.provider === "group") {
-        const gId = model.startsWith("group/") ? model.slice(6) : "deepseek-v4.1-flash";
-        gInfo = getRoutingGroupInfo(gId);
-        if (item.provider === "group" || !item.provider) {
-          item.provider = gInfo?.members?.[0] || item.provider || "";
+    const bodyIdx = line.indexOf(BODY_TAG);
+    if (bodyIdx !== -1) {
+      try {
+        const chunk = JSON.parse(line.slice(bodyIdx + BODY_TAG.length).trim());
+        if (!chunk || !chunk.id) continue;
+        const id = String(chunk.id);
+        const entry = pendingEntry(id);
+        const kind = chunk.k === "a" ? "a" : "b";
+        if (Number.isFinite(Number(chunk.n))) entry.need[kind] = Number(chunk.n);
+        entry.got[kind].set(Number(chunk.i) || 0, typeof chunk.d === "string" ? chunk.d : "");
+        if (pendingComplete(entry)) {
+          const item = finishPending(id, entry);
+          if (applyRecord(item, list)) updatedCount++;
         }
+      } catch (e) {
+        noteParseFailure(e);
       }
-      delete item.routingGroup;
-      item.source = "log";
-
-      const existingIdx = list.findIndex(
-        (h) => h.id === item.id ||
-          (h.source === "usage" && Math.abs(Number(h.time || 0) - Number(item.time || 0)) < 3500 && h.client === item.client)
-      );
-
-      if (existingIdx !== -1) {
-        const resolvedProvider = (item.provider && item.provider !== "group")
-          ? item.provider
-          : (list[existingIdx].provider !== "group" ? list[existingIdx].provider : (gInfo?.members?.[0] || ""));
-        list[existingIdx] = {
-          ...list[existingIdx],
-          ...item,
-          provider: resolvedProvider
-        };
-        delete list[existingIdx].routingGroup;
-      } else {
-        list.unshift(item);
-      }
-      updatedCount++;
-    } catch (e) {
-      console.error("[Daemon] Failed to parse CAMOUFLAGE_RECORD:", e.message);
+      continue;
     }
+
+    const idx = line.indexOf(RECORD_TAG);
+    if (idx === -1) continue;
+
+    let item;
+    try {
+      item = JSON.parse(line.slice(idx + RECORD_TAG.length).trim());
+    } catch (e) {
+      // 旧版单行记录被截断时仍会走到这里（升级前的日志残片）
+      noteParseFailure(e);
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+
+    const parts = item.bodyParts;
+    if (parts && (Number(parts.before) > 0 || Number(parts.after) > 0)) {
+      const id = String(item.id || "log-" + (item.time || Date.now()));
+      item.id = id;
+      const entry = pendingEntry(id);
+      entry.meta = item;
+      entry.need.b = Number(parts.before) || 0;
+      entry.need.a = Number(parts.after) || 0;
+      if (pendingComplete(entry)) {
+        const done = finishPending(id, entry);
+        if (applyRecord(done, list)) updatedCount++;
+      }
+      continue;
+    }
+
+    if (applyRecord(item, list)) updatedCount++;
+  }
+
+  // 日志轮转可能让某些分片永远凑不齐：超时后把已收到的部分落库，不留下悬空记录。
+  const now = Date.now();
+  for (const [id, entry] of Array.from(pendingBodies.entries())) {
+    if (now - entry.at < PENDING_TTL_MS) continue;
+    const item = finishPending(id, entry);
+    if (applyRecord(item, list)) updatedCount++;
   }
 
   return updatedCount;
