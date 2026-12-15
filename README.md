@@ -75,6 +75,7 @@ magpie plugin add magpie-camouflage
 - 供应商/客户端弹窗里的「从真实会话历史获取提示词」下拉来自本机 `page/history-sessions.js`：由 daemon 从历史正文里挑出每个客户端最近的真实提示词生成，随 npm 包发布时是空占位。
 - 打开伪装页面时，Magpie 页面宿主（`main: host.cjs`）会自动拉起并守护 `daemon.mjs`；daemon 启动时会先加载包外持久化历史，再扫描所有候选日志（含 `*.log`）把已有的 `[CAMOUFLAGE_RECORD]` **自动回填**到历史（无正文日志时自动用 `usage.jsonl` 兜底），随后每 1.5 秒增量同步——无需手动运行任何命令。`node scripts/sync-once.mjs` 仅作为可选的诊断/手动补跑入口（`npm i` / `bun add` 时也会由 `postinstall` 执行；`magpie plugin add` 带 `--ignore-scripts` 时同样无需手动补跑）。如需禁用 daemon 可设 `MAGPIE_CAMOUFLAGE_DAEMON_DISABLE=1`。
 - **包外持久化路径**：历史记录真相保存在包外的 `<dataDir>/history.json`（优先读取 `MAGPIE_CAMOUFLAGE_DATA_DIR`，否则为 `<configDir>/camouflage`，默认 `~/.config/magpie/camouflage/history.json`），`page/history-data.js` 仅作为页面渲染缓存。更新或重装插件不会丢失历史；如需彻底清空，执行 `rm -rf ~/.config/magpie/camouflage`（或对应的 `MAGPIE_CAMOUFLAGE_DATA_DIR` 目录）即可。
+- **升级后自动换新 daemon**：daemon 是 detached 常驻进程，插件升级后它仍在内存里跑旧代码（分片解析逻辑会变），历史就会一直按旧规则写。现在 daemon 每 30 秒自检磁盘上的 `package.json` 版本，发现被升级就退出，由页面宿主按新的 `daemon.mjs` 拉起；宿主也会检查 `.history.lock` 里记录的版本，发现是旧版本进程时先停掉再启动。中间件跑在 Magpie 宿主进程里，仍需要**完全重启 Magpie** 才会加载新的 `index.js`。
 - 中间件（`index.js`）运行在 magpie 的沙箱里，没有 `fs`/`process`，也不允许导入 `node:` 内置模块，所以生成数据不放在中间件里做。
 - 发布前 CI 会扫描仓库与 tarball，发现邮箱/手机号/密钥直接失败。
 

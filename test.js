@@ -941,4 +941,71 @@ await runTest("测试 26: 客户端保存提示不再出现 null", async () => {
   }
 });
 
+// 测试 27: 插件升级后，常驻 daemon 必须自检并退出（否则一直跑旧的分片解析逻辑）。
+await runTest("测试 27: daemon 检测到插件版本变化后请求退出重启", async () => {
+  const { tmp, pkg, path } = await createSandbox("camouflage-upgrade-");
+  try {
+    const { pathToFileURL } = await import("node:url");
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ version: "1.0.15" }));
+    const mod = await import(pathToFileURL(path.join(pkg, "daemon.mjs")).href + "?upgrade=" + Date.now());
+    if (mod.upgradeRestartNeeded()) throw new Error("版本未变时不应要求重启");
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ version: "1.0.16" }));
+    if (!mod.upgradeRestartNeeded()) throw new Error("磁盘版本变化后应要求重启");
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 28: 升级后锁里还是旧版本 daemon 时，宿主不能复用它，要停掉再拉起新的。
+await runTest("测试 28: host 发现锁内版本过期会替换旧 daemon", async () => {
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "camouflage-host-lock-"));
+  const dataDir = path.join(tmp, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const fakeDaemon = path.join(tmp, "fake-daemon.mjs");
+  fs.writeFileSync(fakeDaemon, "setTimeout(() => {}, 120000);\n");
+  const oldChild = spawn(process.execPath, [fakeDaemon], { stdio: "ignore", detached: true });
+  oldChild.unref();
+
+  const prevDataDir = process.env.MAGPIE_CAMOUFLAGE_DATA_DIR;
+  const prevDaemonPath = process.env.MAGPIE_CAMOUFLAGE_DAEMON_PATH;
+  const prevDisable = process.env.MAGPIE_CAMOUFLAGE_DAEMON_DISABLE;
+  try {
+    fs.writeFileSync(
+      path.join(dataDir, ".history.lock"),
+      JSON.stringify({ pid: oldChild.pid, service: "camouflage", version: "1.0.0" }) + "\n"
+    );
+    process.env.MAGPIE_CAMOUFLAGE_DATA_DIR = dataDir;
+    process.env.MAGPIE_CAMOUFLAGE_DAEMON_PATH = fakeDaemon;
+    delete process.env.MAGPIE_CAMOUFLAGE_DAEMON_DISABLE;
+
+    const host = require("./host.cjs");
+    host.__host.resetState();
+    const started = host.__host.startDaemon();
+    if (!started.spawned) throw new Error("旧版本 daemon 应被替换而不是复用: " + JSON.stringify(started));
+
+    let oldAlive = true;
+    for (let i = 0; i < 40 && oldAlive; i++) {
+      try { process.kill(oldChild.pid, 0); await new Promise((r) => setTimeout(r, 50)); } catch (e) { oldAlive = false; }
+    }
+    if (oldAlive) throw new Error("旧 daemon 没有被停掉");
+
+    const lock = JSON.parse(fs.readFileSync(path.join(dataDir, ".history.lock"), "utf8"));
+    if (lock.version !== JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version) {
+      throw new Error("新锁未记录当前插件版本: " + JSON.stringify(lock));
+    }
+    host.__host.stopDaemon();
+  } finally {
+    try { process.kill(oldChild.pid, "SIGKILL"); } catch (e) {}
+    if (prevDataDir === undefined) delete process.env.MAGPIE_CAMOUFLAGE_DATA_DIR; else process.env.MAGPIE_CAMOUFLAGE_DATA_DIR = prevDataDir;
+    if (prevDaemonPath === undefined) delete process.env.MAGPIE_CAMOUFLAGE_DAEMON_PATH; else process.env.MAGPIE_CAMOUFLAGE_DAEMON_PATH = prevDaemonPath;
+    if (prevDisable !== undefined) process.env.MAGPIE_CAMOUFLAGE_DAEMON_DISABLE = prevDisable;
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
 console.log("\n🎉 全解耦架构单元测试全部通过！");

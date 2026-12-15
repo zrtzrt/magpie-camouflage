@@ -9,6 +9,27 @@ import { maskUser } from "./lib/redact.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const PACKAGE_JSON_PATH = path.join(__dirname, "package.json");
+
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
+    return pkg && pkg.version ? String(pkg.version) : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+// daemon 是 detached 常驻进程：插件升级后它仍在内存里跑旧代码（分片解析逻辑已经变了），
+// 历史就会一直按旧规则写，用户看到的是「升级了还是读不出正文」（issue #2 后续）。
+// 自检到磁盘版本变了就退出，让宿主按新的 daemon.mjs 重新拉起。
+const LOADED_VERSION = readPackageVersion();
+
+export function upgradeRestartNeeded() {
+  const onDisk = readPackageVersion();
+  return Boolean(LOADED_VERSION && onDisk && onDisk !== LOADED_VERSION);
+}
+
 /**
  * 解析用户主目录：HOME -> USERPROFILE -> os.homedir()，且必须是存在的绝对路径。
  * 容器里的 HOME 可能缺失或指向不存在的目录，不能直接拿 process.env.HOME 拼路径。
@@ -906,7 +927,10 @@ function applyRecord(item, list) {
       ...item,
       provider: resolvedProvider
     };
+    // 旧版 daemon 会把分片元信息一起入库，升级后重写同一条时顺手清掉。
     delete list[existingIdx].routingGroup;
+    delete list[existingIdx].bodyParts;
+    delete list[existingIdx].bodySame;
   } else {
     list.unshift(item);
   }
@@ -1178,8 +1202,14 @@ function startDaemon() {
     }
   }, 1500);
 
-  // 每 30 秒同步一次真实供应商与本机 Agent 客户端
+  // 每 30 秒同步一次真实供应商与本机 Agent 客户端；顺带检查插件是否已被升级。
   setInterval(() => {
+    if (upgradeRestartNeeded()) {
+      const onDisk = readPackageVersion();
+      console.log("[Daemon] 插件已从 " + LOADED_VERSION + " 升级到 " + onDisk + "，退出以便宿主拉起新 daemon");
+      // 退出码 0 会被宿主当成「已有实例在跑」，所以用一个明确的非 0 值触发重启。
+      process.exit(75);
+    }
     syncRealProviders();
     syncRealClients();
   }, 30_000);

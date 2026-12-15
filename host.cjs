@@ -39,6 +39,10 @@ function isChildAlive(child) {
 }
 
 function dataDir() {
+  // 与 daemon 的 MAGPIE_CAMOUFLAGE_DATA_DIR 保持一致：锁跟着历史数据走，
+  // 也方便测试用临时目录跑，不污染包内 page/data。
+  const custom = process.env.MAGPIE_CAMOUFLAGE_DATA_DIR;
+  if (custom && path.isAbsolute(custom)) return custom;
   return path.join(__dirname, "page", "data");
 }
 
@@ -59,24 +63,57 @@ function isDaemonDisabled() {
   return process.env.MAGPIE_CAMOUFLAGE_DAEMON_DISABLE === "1";
 }
 
-// daemon 是 detached 的，可能比插件宿主活得更久，因此「是否已有 daemon」不能只看
-// 自己的子进程，必须看锁文件里的 pid 是否还活着；否则宿主每次重启都会再 spawn 一个。
-// process.kill(pid, 0) 只探测存在性；EPERM 表示进程存在但无权发信号，同样算活。
-function lockDaemonPid() {
+function packageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+    return pkg && pkg.version ? String(pkg.version) : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+// 锁里连插件版本一起记：升级后旧 daemon 还活着，但它跑的是旧的分片解析逻辑，
+// 只看 pid 会一直复用它，用户看到的就是「升级了还是读不出正文」（issue #2 后续）。
+// 没有 version 字段的锁来自旧版本，同样按过期处理。
+function readLock() {
   try {
     const parsed = JSON.parse(fs.readFileSync(lockPath(), "utf8"));
     const pid = Number(parsed && parsed.pid);
     if (!Number.isInteger(pid) || pid <= 0) return null;
-    try {
-      process.kill(pid, 0);
-      return pid;
-    } catch (error) {
-      if (error && error.code === "EPERM") return pid;
-      return null;
-    }
+    return {
+      pid,
+      service: String((parsed && parsed.service) || ""),
+      version: String((parsed && parsed.version) || ""),
+      alive: isPidAlive(pid),
+    };
   } catch (_) {
     return null;
   }
+}
+
+function isStaleLock(lock) {
+  if (!lock || !lock.alive) return false;
+  if (lock.service && lock.service !== SERVICE_ID) return false;
+  const current = packageVersion();
+  if (!current) return false;
+  return !lock.version || lock.version !== current;
+}
+
+// daemon 是 detached 的，可能比插件宿主活得更久，因此「是否已有 daemon」不能只看
+// 自己的子进程，必须看锁文件里的 pid 是否还活着；否则宿主每次重启都会再 spawn 一个。
+// process.kill(pid, 0) 只探测存在性；EPERM 表示进程存在但无权发信号，同样算活。
+function lockDaemonPid() {
+  const lock = readLock();
+  return lock && lock.alive ? lock.pid : null;
 }
 
 function writeLock(pid) {
@@ -84,7 +121,7 @@ function writeLock(pid) {
     fs.mkdirSync(dataDir(), { recursive: true });
     fs.writeFileSync(
       lockPath(),
-      JSON.stringify({ pid, service: SERVICE_ID, startedAt: new Date().toISOString() }) + "\n",
+      JSON.stringify({ pid, service: SERVICE_ID, version: packageVersion(), startedAt: new Date().toISOString() }) + "\n",
       "utf8"
     );
   } catch (error) {
@@ -136,10 +173,18 @@ function startDaemon() {
     return { ok: true, spawned: false, pid: state.child.pid, reused: true };
   }
 
-  // 其他宿主实例留下的 detached daemon 还活着：复用，不再 spawn。
-  const lockedPid = lockDaemonPid();
-  if (lockedPid !== null) {
-    return { ok: true, spawned: false, pid: lockedPid, reused: true };
+  // 其他宿主实例留下的 detached daemon 还活着：同版本复用；跨版本先停掉旧的再拉起新的。
+  const lock = readLock();
+  if (lock && lock.alive) {
+    if (!isStaleLock(lock)) {
+      return { ok: true, spawned: false, pid: lock.pid, reused: true };
+    }
+    try {
+      process.kill(lock.pid, "SIGTERM");
+    } catch (_) {
+      /* 已经退出或无权发送：继续按过期处理 */
+    }
+    clearLock(lock.pid);
   }
 
   const daemon = daemonPath();
