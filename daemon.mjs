@@ -849,7 +849,11 @@ function finishPending(id, entry) {
   const item = { ...entry.meta };
   delete item.bodyParts;
   item.fullBefore = joinParts(entry.got.b).slice(0, MAX_BODY_CHARS);
-  item.fullAfter = joinParts(entry.got.a).slice(0, MAX_BODY_CHARS);
+  // 中间件对「直通」请求只发一份分片（bodySame），这里复制回 after，省一半日志量。
+  item.fullAfter = entry.meta.bodySame
+    ? item.fullBefore
+    : joinParts(entry.got.a).slice(0, MAX_BODY_CHARS);
+  delete item.bodySame;
   return item;
 }
 
@@ -969,6 +973,16 @@ function ingestLogText(text, list) {
   const now = Date.now();
   for (const [id, entry] of Array.from(pendingBodies.entries())) {
     if (now - entry.at < PENDING_TTL_MS) continue;
+    // 分片丢失（Magpie 日志有单次输出上限）会表现为 n 与实际片数不一致，
+    // 以前这里静默降级成「无正文」，issue #2 很难定位；留一条诊断日志。
+    if (entry.meta && !pendingComplete(entry)) {
+      console.error(
+        "[Daemon] 分片未收齐，按已收到部分入库:",
+        id,
+        "before=" + entry.got.b.size + "/" + entry.need.b,
+        "after=" + entry.got.a.size + "/" + entry.need.a
+      );
+    }
     const item = finishPending(id, entry);
     if (applyRecord(item, list)) updatedCount++;
   }

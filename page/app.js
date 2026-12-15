@@ -1096,22 +1096,26 @@
 
   $("btn-save-client-modal").addEventListener("click", () => {
     if (!activeClientId) return;
+    // 同供应商弹窗：closeClientModal() 会把 activeClientId 置 null，
+    // 先留住 id 与显示名，否则提示会变成「已保存「null」屏蔽规则」（issue #2 客户端页面）。
+    const cid = activeClientId;
+    const clientName = (clientsList.find((c) => c.id === cid) || {}).name || cid;
     const validRules = clientTempRules.filter(r => r.pattern && r.pattern.trim());
 
     if (validRules.length === 0) {
-      delete options.clients[activeClientId];
+      delete options.clients[cid];
       closeClientModal();
-      saveOptions(`已清空「${activeClientId}」配置（无有效规则）`);
+      saveOptions(`已清空「${clientName}」配置（无有效规则）`);
       return;
     }
 
-    options.clients[activeClientId] = {
+    options.clients[cid] = {
       enabled: true,
       rules: validRules
     };
 
     closeClientModal();
-    saveOptions(`已保存「${activeClientId}」屏蔽规则 (${validRules.length} 条)`);
+    saveOptions(`已保存「${clientName}」屏蔽规则 (${validRules.length} 条)`);
   });
 
   $("btnCloseClientModal").addEventListener("click", closeClientModal);

@@ -20,6 +20,10 @@ const BODY_TAG = "[CAMOUFLAGE_BODY]:";
 const MAX_LOG_CHARS = 1500; // 单条日志消息的安全上限（截断线约 2000）
 const CHUNK_BUDGET = 1100; // 每片正文 JSON 转义后的字符上限
 const MAX_BODY_CHARS = 200000; // 单侧正文存档上限，避免历史文件无限膨胀
+// Magpie 对中间件一次请求产生的日志有约 64KB 的总量上限，超出的行会被整段丢弃。
+// 分片一旦丢片，daemon 永远凑不齐 n，历史里就只剩「无正文记录」（issue #2 复现：
+// 一条 180KB 的正文 n=123，实际只落盘 59 片）。所以单侧分片数必须封顶。
+const MAX_PARTS_PER_SIDE = 10; // 10 × 1100 ≈ 11KB，两侧合计约 23KB，安全低于 64KB
 
 /** JSON.stringify 会按这个长度转义单个字符（非 ASCII 原样保留，不转义） */
 function escapeLength(ch) {
@@ -56,10 +60,35 @@ function clipBody(text) {
   return { text: text.slice(0, MAX_BODY_CHARS), clipped: true };
 }
 
+/**
+ * 分片过多时只保留头尾，中间用省略标记代替。
+ * 日志总量有硬上限，宁可截断也不要把整条记录撑爆、导致分片被丢、历史整条读不到。
+ */
+function compactParts(parts, maxParts) {
+  if (parts.length <= maxParts) return { parts: parts, omitted: 0 };
+  // 省略标记本身占一片，头尾各分剩下的额度，保证总片数不超过 maxParts。
+  const dataParts = Math.max(2, maxParts - 1);
+  const headCount = Math.ceil(dataParts / 2);
+  const tailCount = dataParts - headCount;
+  const head = parts.slice(0, headCount);
+  const tail = parts.slice(parts.length - tailCount);
+  const omitted = parts.slice(headCount, parts.length - tailCount).reduce((sum, p) => sum + p.length, 0);
+  return {
+    parts: head.concat(["\n…（中间省略 " + omitted + " 字符）…\n"]).concat(tail),
+    omitted: omitted,
+  };
+}
+
 /** 把一条记录写进日志：短的一行写完，长的一行元信息 + 多行正文分片 */
 function emitRecord(meta, before, after) {
-  const beforeParts = splitBody(before, CHUNK_BUDGET);
-  const afterParts = splitBody(after, CHUNK_BUDGET);
+  const beforeCompact = compactParts(splitBody(before, CHUNK_BUDGET), MAX_PARTS_PER_SIDE);
+  const sameBody = after === before && before.length > 0;
+  const afterCompact = sameBody
+    ? { parts: [], omitted: 0 }
+    : compactParts(splitBody(after, CHUNK_BUDGET), MAX_PARTS_PER_SIDE);
+  const beforeParts = beforeCompact.parts;
+  const afterParts = afterCompact.parts;
+  if (beforeCompact.omitted || afterCompact.omitted) meta.bodiesTruncated = true;
 
   const inline = Object.assign({}, meta, { fullBefore: before, fullAfter: after });
   const oneLine = RECORD_TAG + JSON.stringify(inline);
@@ -69,6 +98,8 @@ function emitRecord(meta, before, after) {
   }
 
   meta.bodyParts = { before: beforeParts.length, after: afterParts.length };
+  // 直通请求的 before/after 往往一模一样：只发一份分片，daemon 侧复制即可。
+  if (sameBody) meta.bodySame = true;
   console.error(RECORD_TAG + JSON.stringify(meta));
 
   const emitParts = (kind, parts) => {

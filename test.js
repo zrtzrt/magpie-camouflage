@@ -837,4 +837,108 @@ await runTest("测试 24: 供应商保存提示不再出现 null，保存失败�
   if (!appSrc.includes("once a second")) throw new Error("未处理 Magpie 每秒一次写入的限流");
 });
 
+// 测试 25: 超长正文必须把分片总量压在 Magpie 单次日志上限内（实测约 64KB，
+// 超出部分整段丢失，n 与实际片数不符 → 新请求永远只有「无正文记录」）。
+await runTest("测试 25: 超长正文分片有总量上限，截断后仍可重组入库", async () => {
+  const emitLines = (entry) => {
+    const out = [];
+    const originalError = console.error;
+    console.error = (...args) => { out.push(args.join(" ")); };
+    try {
+      recordHistory(entry);
+    } finally {
+      console.error = originalError;
+    }
+    return out;
+  };
+  const baseEntry = (id, before, after) => ({
+    id: id,
+    time: 1796007000000,
+    timestamp: "2026-12-01 16:00:00",
+    model: "deepseek/deepseek-chat",
+    provider: "deepseek",
+    client: "dsh",
+    clientStripped: false,
+    strippedRules: [],
+    providerInjected: false,
+    injectedInfo: null,
+    status: "超长正文",
+    fullBefore: before,
+    fullAfter: after
+  });
+  const parseParts = (lines) => {
+    const metaLine = lines.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+    const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+    const parts = { b: [], a: [] };
+    for (const line of lines) {
+      const i = line.indexOf("[CAMOUFLAGE_BODY]:");
+      if (i === -1) continue;
+      const chunk = JSON.parse(line.slice(i + "[CAMOUFLAGE_BODY]:".length));
+      parts[chunk.k][chunk.i] = chunk.d;
+    }
+    return { meta: meta, parts: parts };
+  };
+
+  const before = "系统".repeat(30000); // 60000 字符，原样分片会产出 55 片
+  const after = "提示".repeat(30000);
+  const lines = emitLines(baseEntry("req-cap-1", before, after));
+  const totalChars = lines.reduce((n, l) => n + l.length, 0);
+  if (totalChars > 32768) {
+    throw new Error("分片总量 " + totalChars + " 字符，仍会撞上 Magpie 的日志上限");
+  }
+  const parsed = parseParts(lines);
+  if (parsed.meta.bodyParts.before > 10 || parsed.meta.bodyParts.after > 10) {
+    throw new Error("单侧分片数未封顶: " + JSON.stringify(parsed.meta.bodyParts));
+  }
+  if (parsed.meta.bodiesTruncated !== true) throw new Error("截断后没有标记 bodiesTruncated");
+  const joinedBefore = parsed.parts.b.join("");
+  if (!joinedBefore.includes("中间省略")) throw new Error("截断处缺少省略标记");
+  if (!joinedBefore.startsWith("系统系统")) throw new Error("截断后丢了开头");
+  if (!joinedBefore.endsWith("系统系统")) throw new Error("截断后丢了结尾");
+  if (parsed.parts.a.join("").startsWith("系统")) throw new Error("after 正文混入了 before");
+
+  // 直通请求（before 与 after 相同）只发一份分片，daemon 侧应复制回 after。
+  const same = emitLines(baseEntry("req-cap-same", before, before));
+  const sameParsed = parseParts(same);
+  if (sameParsed.meta.bodySame !== true) throw new Error("相同正文没有标记 bodySame");
+  if (sameParsed.meta.bodyParts.after !== 0) throw new Error("相同正文仍重复发送 after 分片");
+
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-cap-");
+  try {
+    fs.mkdirSync(path.join(home, "Library/Logs/magpie"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "Library/Logs/magpie/app.log"),
+      lines.concat(same).map((l) => "2026/12/01 16:00:00 middleware /x [error]: " + l).join("\n") + "\n"
+    );
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    await runSyncInfo(pkg, env);
+    const entries = readHistoryEntries(pkg, path);
+    const capped = entries.find((e) => e.id === "req-cap-1");
+    if (!capped) throw new Error("截断记录未入库");
+    if (!capped.fullBefore.includes("中间省略")) throw new Error("入库正文没有省略标记");
+    if (capped.fullBefore.length >= before.length) throw new Error("入库正文没有被截断");
+    if (capped.bodiesTruncated !== true) throw new Error("入库条目没有 bodiesTruncated 标记");
+    const sameEntry = entries.find((e) => e.id === "req-cap-same");
+    if (!sameEntry) throw new Error("相同正文记录未入库");
+    if (sameEntry.fullAfter !== sameEntry.fullBefore) throw new Error("bodySame 没有复制回 after");
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 26: 客户端弹窗保存提示同样不能出现 null（issue #2 客户端页面遗留）。
+await runTest("测试 26: 客户端保存提示不再出现 null", async () => {
+  const appSrc = fs.readFileSync(new URL("./page/app.js", import.meta.url), "utf8");
+  if (!appSrc.includes("const cid = activeClientId;")) {
+    throw new Error("客户端保存前没有留住 activeClientId");
+  }
+  const staleSave = "已保存「" + "${activeClientId}」屏蔽规则";
+  if (appSrc.includes(staleSave)) {
+    throw new Error("客户端保存提示仍在 closeClientModal() 之后引用 activeClientId");
+  }
+  if (!appSrc.includes("已保存「" + "${clientName}」屏蔽规则")) {
+    throw new Error("客户端保存提示没有改用预先留住的显示名");
+  }
+});
+
 console.log("\n🎉 全解耦架构单元测试全部通过！");

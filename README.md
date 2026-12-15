@@ -86,7 +86,9 @@ magpie plugin add magpie-camouflage
 2. **调用 Magpie CLI**：`magpie log --path` 获取日志路径；`magpie data` 的 `files:` / `cache:` 两行获取配置与缓存目录。
 3. **按 Magpie appdir 规则兜底**：配置目录为 `$XDG_CONFIG_HOME/magpie`（仅绝对路径）否则 `~/.config/magpie`；缓存目录为 `$XDG_CACHE_HOME/magpie`（仅绝对路径）否则 `~/.cache/magpie`。日志目录会自动扫描 `<configDir>/logs/*.log`、`$XDG_STATE_HOME/magpie/*.log`、`~/Library/Logs/magpie/*.log`、`~/.local/state/magpie/*.log` 与 Windows `%LOCALAPPDATA%\magpie\logs`。
 
-**长正文怎么存**：Magpie 会把单条日志消息截断到约 2000 字符（`app.log` 实测最长行 2061，含时间戳前缀，尾部补“…”）。几十 KB 的系统提示词如果整条 JSON 打一行，必然被切断、daemon 解析失败，历史记录就只剩“无正文记录（来自用量日志）”。所以中间件把长记录拆成一条 `[CAMOUFLAGE_RECORD]` 元信息（正文留空、带 `bodyParts` 分片计数）加多条 `[CAMOUFLAGE_BODY]` 分片（每行 ≤1500 字符），daemon 按 id 收齐后拼回原文，再写入 `history.json`（issue #2）。单侧正文最多存 200000 字符，超长部分会被截断并标记 `bodiesTruncated`。
+**长正文怎么存**：Magpie 会把单条日志消息截断到约 2000 字符（`app.log` 实测最长行 2061，含时间戳前缀，尾部补“…”）。几十 KB 的系统提示词如果整条 JSON 打一行，必然被切断、daemon 解析失败，历史记录就只剩“无正文记录（来自用量日志）”。所以中间件把长记录拆成一条 `[CAMOUFLAGE_RECORD]` 元信息（正文留空、带 `bodyParts` 分片计数）加多条 `[CAMOUFLAGE_BODY]` 分片（每行 ≤1500 字符），daemon 按 id 收齐后拼回原文，再写入 `history.json`（issue #2）。
+
+Magpie 对中间件单次输出还有约 64KB 的总量限制，超出部分会整段丢弃——分片丢一片，`n` 就永远凑不齐，历史又变回“无正文记录”（issue #2 二次复现：单侧 123 片只落盘 59 片）。因此单侧分片数硬性封顶 10 片：超过时只保留头尾，中间以“（中间省略 N 字符）”标记，并写入 `bodiesTruncated`；直通请求（`fullBefore === fullAfter`）只发一份分片并标记 `bodySame`，daemon 侧复制回 after，日志量再省一半。
 
 容器/非 macOS 环境常见问题：镜像里没有 `$HOME/Library/Logs/magpie`，或手动创建的 `app.log` 是空文件。此时插件会自动扫描全部候选日志与 `*.log`，并在无正文日志时回退到 `usage.jsonl`；如需指定真实日志路径，也可在容器内执行 `magpie log --path`，设置 `MAGPIE_BIN=/path/to/magpie` 或 `MAGPIE_LOG_PATH=/path/to/app.log`。可选诊断：运行 `node scripts/sync-once.mjs` 会打印解析结果并手动补跑一次，例如：
 
