@@ -89,7 +89,7 @@ magpie plugin add magpie-camouflage
 
 **长正文怎么存**：Magpie 会把单条日志消息截断到约 2000 字符（`app.log` 实测最长行 2061，含时间戳前缀，尾部补“…”）。几十 KB 的系统提示词如果整条 JSON 打一行，必然被切断、daemon 解析失败，历史记录就只剩“无正文记录（来自用量日志）”。所以中间件把长记录拆成一条 `[CAMOUFLAGE_RECORD]` 元信息（正文留空、带 `bodyParts` 分片计数）加多条 `[CAMOUFLAGE_BODY]` 分片（每行 ≤1500 字符），daemon 按 id 收齐后拼回原文，再写入 `history.json`（issue #2）。
 
-Magpie 对中间件单次输出还有约 64KB 的总量限制，超出部分会整段丢弃——分片丢一片，`n` 就永远凑不齐，历史又变回“无正文记录”（issue #2 二次复现：单侧 123 片只落盘 59 片）。因此单侧分片数硬性封顶 10 片：超过时只保留头尾，中间以“（中间省略 N 字符）”标记，并写入 `bodiesTruncated`；直通请求（`fullBefore === fullAfter`）只发一份分片并标记 `bodySame`，daemon 侧复制回 after，日志量再省一半。
+Magpie 对中间件日志真正硬限制是两条（源码 `internal/middleware/middleware.go`）：单条消息截断到 2000 字符，且 `m.say` 对每个中间件**每分钟最多 60 行**（`linesAMinute = 60`），超出的行被静默丢弃——分片丢一片，`n` 就永远凑不齐，历史又变回“无正文记录”（issue #2 二次复现：一条 180KB 正文 123 片只落盘 59 片，正好 59 片 + 1 条元信息 = 60 行）。所以中间件自己记分钟账本：每片尽量装满（约 1800 字符转义后长度，单行仍 < 2000），单条记录最多 6 行（1 行元信息 + 5 片正文：头尾保留，中间以“（中间省略 N 字符）”标记并写 `bodiesTruncated`），并记分钟账本自适应收缩；额度不够就整条不发——绝不发一条“声明了 n 片却发不全”的半成品。JS 账本只在单个运行时实例内有效（Magpie 用 sync.Pool，并发请求会各起实例），单条 6 行保证即使 10 个实例同时各发一条也刚好不超 60 行。daemon 侧等 15 秒仍收不齐就按已收到的部分入库并打印诊断。直通请求（`fullBefore === fullAfter`）只发一份分片并标记 `bodySame`，daemon 侧复制回 after，省一半行数。全局伪装开关关闭时仍会只读记录历史（状态标为“全局伪装已关闭（仅记录历史）”）。
 
 容器/非 macOS 环境常见问题：镜像里没有 `$HOME/Library/Logs/magpie`，或手动创建的 `app.log` 是空文件。此时插件会自动扫描全部候选日志与 `*.log`，并在无正文日志时回退到 `usage.jsonl`；如需指定真实日志路径，也可在容器内执行 `magpie log --path`，设置 `MAGPIE_BIN=/path/to/magpie` 或 `MAGPIE_LOG_PATH=/path/to/app.log`。可选诊断：运行 `node scripts/sync-once.mjs` 会打印解析结果并手动补跑一次，例如：
 

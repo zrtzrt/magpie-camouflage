@@ -9,21 +9,59 @@
 // 所以 node:fs / node:path / node:child_process / node:url 之类的导入会让整个中间件加载失败（issue #1）。
 // 需要读写本机文件的逻辑一律放在 middleware 之外：scripts/sync-once.mjs、daemon.mjs。
 
-// Magpie 会把日志的每条消息截断到约 2000 字符（实测 app.log 单行最长 2061，含 58
-// 字符的日期/来源前缀，尾部补 "…"）。整条记录打一行时，正文一长就被切成残片，
-// daemon 只能 JSON Parse error，历史记录于是退化成 usage 兜底（"无正文记录"），
-// 页面上就读不到提示词了 —— issue #2。
-// 处理办法：短记录仍然一行；长记录拆成一条元信息 + 若干正文分片，每片都远低于
-// 截断阈值，由 daemon 按 id 重新拼回。
+// Magpie 对中间件日志有两道硬限制（internal/middleware/middleware.go）：
+//   1. 每条消息截断到 2000 字符（m.say: len(msg) > 2000 就切掉加 "…"）；
+//   2. m.say 每个中间件每分钟最多 60 行（linesAMinute = 60），超出直接丢弃、无任何提示。
+// 所以「把正文分片打进日志」必须同时守住：单行 ≤ 2000 字符、每分钟总行数 ≤ 60。
+// 之前按 64KB 估算、每片 1100 字符、单侧 10 片是错的：桌面端一条 180KB 正文 n=123
+// 只落盘 59 片，正好是 59 片 + 1 条元信息 = 60 行/分钟的上限（issue #2）。
+// 现在的做法：
+//   - 每片尽量装满（CHUNK_BUDGET），同样行数能带更多正文；
+//   - 中间件自己记分钟账本，发之前先算这个分钟还剩几行，按剩余额度决定每条记录保留
+//     多少片（头 + 尾，中间省略）。宁可少存，也绝不发一条「声明了 n 片却发不全」的记录；
+//   - 额度不够时整条放弃，daemon 会退回 usage 记录，而不是留一条永远凑不齐的半成品。
 const RECORD_TAG = "[CAMOUFLAGE_RECORD]:";
 const BODY_TAG = "[CAMOUFLAGE_BODY]:";
-const MAX_LOG_CHARS = 1500; // 单条日志消息的安全上限（截断线约 2000）
-const CHUNK_BUDGET = 1100; // 每片正文 JSON 转义后的字符上限
+const MAX_LOG_CHARS = 1900; // 单条日志消息的安全上限（Magpie 截断线 2000）
+const CHUNK_BUDGET = 1800; // 每片正文 JSON 转义后的字符上限（加上包装仍 < 2000）
 const MAX_BODY_CHARS = 200000; // 单侧正文存档上限，避免历史文件无限膨胀
-// Magpie 对中间件一次请求产生的日志有约 64KB 的总量上限，超出的行会被整段丢弃。
-// 分片一旦丢片，daemon 永远凑不齐 n，历史里就只剩「无正文记录」（issue #2 复现：
-// 一条 180KB 的正文 n=123，实际只落盘 59 片）。所以单侧分片数必须封顶。
-const MAX_PARTS_PER_SIDE = 10; // 10 × 1100 ≈ 11KB，两侧合计约 23KB，安全低于 64KB
+const MAX_PARTS_PER_SIDE = 12; // 额度充足时单侧最多保留的片数（约 21KB）
+const LINES_PER_MINUTE = 60; // 与 Magpie internal/middleware.linesAMinute 保持一致
+// JS 账本只在当前实例里有效：Magpie 用 sync.Pool 管实例，并发请求会各起一个运行时，
+// 各自的计数互不可见，而 m.say 的 60 行是全中间件共享的。所以单条记录本身必须够小：
+// 6 行（1 元信息 + 5 分片），即使 10 个实例同时各发一条也刚好不超 60。
+const MAX_LINES_PER_RECORD = 6;
+
+let budgetMinute = -1;
+let budgetUsed = 0;
+
+function currentMinute() {
+  return Math.floor(Date.now() / 60000);
+}
+
+/** 本分钟还剩多少行日志额度（跨分钟自动清零） */
+function budgetRemaining() {
+  const m = currentMinute();
+  if (m !== budgetMinute) {
+    budgetMinute = m;
+    budgetUsed = 0;
+  }
+  return LINES_PER_MINUTE - budgetUsed;
+}
+
+/** 占一行额度再输出；额度用尽返回 false，绝不超发 */
+function emitLine(line) {
+  if (budgetRemaining() <= 0) return false;
+  budgetUsed++;
+  console.error(line);
+  return true;
+}
+
+/** 仅供测试：重置分钟账本 */
+export function resetLogBudgetForTest() {
+  budgetMinute = -1;
+  budgetUsed = 0;
+}
 
 /** JSON.stringify 会按这个长度转义单个字符（非 ASCII 原样保留，不转义） */
 function escapeLength(ch) {
@@ -66,51 +104,106 @@ function clipBody(text) {
  */
 function compactParts(parts, maxParts) {
   if (parts.length <= maxParts) return { parts: parts, omitted: 0 };
+  const sum = (arr) => arr.reduce((total, p) => total + p.length, 0);
+  if (maxParts <= 1) {
+    // 只剩一行额度：保头，省略信息附在头片末尾（仍标记截断）
+    const omitted = sum(parts.slice(1));
+    return { parts: [parts[0] + "\n…（中间省略 " + omitted + " 字符）…\n"], omitted: omitted };
+  }
+  if (maxParts === 2) {
+    const omitted = sum(parts.slice(1, parts.length - 1));
+    return {
+      parts: [parts[0] + "\n…（中间省略 " + omitted + " 字符）…\n"].concat(parts.slice(parts.length - 1)),
+      omitted: omitted,
+    };
+  }
   // 省略标记本身占一片，头尾各分剩下的额度，保证总片数不超过 maxParts。
-  const dataParts = Math.max(2, maxParts - 1);
+  const dataParts = maxParts - 1;
   const headCount = Math.ceil(dataParts / 2);
   const tailCount = dataParts - headCount;
   const head = parts.slice(0, headCount);
   const tail = parts.slice(parts.length - tailCount);
-  const omitted = parts.slice(headCount, parts.length - tailCount).reduce((sum, p) => sum + p.length, 0);
+  const omitted = sum(parts.slice(headCount, parts.length - tailCount));
   return {
     parts: head.concat(["\n…（中间省略 " + omitted + " 字符）…\n"]).concat(tail),
     omitted: omitted,
   };
 }
 
-/** 把一条记录写进日志：短的一行写完，长的一行元信息 + 多行正文分片 */
+/**
+ * 在剩余行数额度内，决定 before / after 各保留多少片。
+ * 返回 { beforeCap, afterCap }，两者之和不超过 allowed。
+ */
+function planCaps(beforeCount, afterCount, sameBody, allowed) {
+  if (sameBody || afterCount === 0) {
+    return { beforeCap: Math.max(0, Math.min(beforeCount, MAX_PARTS_PER_SIDE, allowed)), afterCap: 0 };
+  }
+  if (allowed < 2) {
+    // 只够一片：优先 before；after 不同的记录只能先保住原始提示词
+    return { beforeCap: Math.max(0, Math.min(beforeCount, MAX_PARTS_PER_SIDE, allowed)), afterCap: 0 };
+  }
+  let beforeCap = Math.min(beforeCount, MAX_PARTS_PER_SIDE, Math.max(1, Math.floor(allowed / 2)));
+  let afterCap = Math.min(afterCount, MAX_PARTS_PER_SIDE, allowed - beforeCap);
+  // 某一边本身片数就少，把没用掉的额度还给另一边
+  let spare = allowed - beforeCap - afterCap;
+  if (spare > 0 && beforeCap < beforeCount && beforeCap < MAX_PARTS_PER_SIDE) {
+    const add = Math.min(spare, beforeCount - beforeCap, MAX_PARTS_PER_SIDE - beforeCap);
+    beforeCap += add;
+    spare -= add;
+  }
+  if (spare > 0 && afterCap < afterCount && afterCap < MAX_PARTS_PER_SIDE) {
+    const add = Math.min(spare, afterCount - afterCap, MAX_PARTS_PER_SIDE - afterCap);
+    afterCap += add;
+  }
+  return { beforeCap: beforeCap, afterCap: afterCap };
+}
+
+/**
+ * 把一条记录写进日志：短的一行写完；长的一行元信息 + 若干正文分片。
+ * 所有输出都经过分钟账本，保证「元信息声明的片数 = 实际发出的片数」。
+ */
 function emitRecord(meta, before, after) {
-  const beforeCompact = compactParts(splitBody(before, CHUNK_BUDGET), MAX_PARTS_PER_SIDE);
+  const inline = Object.assign({}, meta, { fullBefore: before, fullAfter: after });
+  const oneLine = RECORD_TAG + JSON.stringify(inline);
+  if (oneLine.length <= MAX_LOG_CHARS) {
+    return emitLine(oneLine);
+  }
+
   const sameBody = after === before && before.length > 0;
+  const beforeAll = splitBody(before, CHUNK_BUDGET);
+  const afterAll = sameBody ? [] : splitBody(after, CHUNK_BUDGET);
+
+  const remaining = budgetRemaining();
+  // 先扣掉元信息那一行，再受单条记录行数上限约束
+  const allowedParts = Math.min(remaining - 1, MAX_LINES_PER_RECORD - 1);
+  if (allowedParts < 1) return false; // 本分钟额度用完：整条放弃，不留半成品
+
+  const caps = planCaps(beforeAll.length, afterAll.length, sameBody, allowedParts);
+  if (caps.beforeCap + caps.afterCap < 1) return false;
+
+  const beforeCompact = compactParts(beforeAll, caps.beforeCap);
   const afterCompact = sameBody
     ? { parts: [], omitted: 0 }
-    : compactParts(splitBody(after, CHUNK_BUDGET), MAX_PARTS_PER_SIDE);
+    : compactParts(afterAll, caps.afterCap);
   const beforeParts = beforeCompact.parts;
   const afterParts = afterCompact.parts;
   if (beforeCompact.omitted || afterCompact.omitted) meta.bodiesTruncated = true;
 
-  const inline = Object.assign({}, meta, { fullBefore: before, fullAfter: after });
-  const oneLine = RECORD_TAG + JSON.stringify(inline);
-  if (oneLine.length <= MAX_LOG_CHARS) {
-    console.error(oneLine);
-    return;
-  }
-
   meta.bodyParts = { before: beforeParts.length, after: afterParts.length };
   // 直通请求的 before/after 往往一模一样：只发一份分片，daemon 侧复制即可。
   if (sameBody) meta.bodySame = true;
-  console.error(RECORD_TAG + JSON.stringify(meta));
+  if (!emitLine(RECORD_TAG + JSON.stringify(meta))) return false;
 
   const emitParts = (kind, parts) => {
     for (let i = 0; i < parts.length; i++) {
-      console.error(
+      emitLine(
         BODY_TAG + JSON.stringify({ id: meta.id, k: kind, i: i, n: parts.length, d: parts[i] })
       );
     }
   };
   emitParts("b", beforeParts);
   emitParts("a", afterParts);
+  return true;
 }
 
 /**
@@ -134,7 +227,7 @@ export function recordHistory(entry, options) {
     emitRecord(meta, before.text, after.text);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {
-      console.error("[Camouflage History Error]:", err?.message || String(err));
+      emitLine("[Camouflage History Error]: " + (err?.message || String(err)));
     }
   }
 }
@@ -363,6 +456,41 @@ function identifyProviderTarget(ctx, body) {
 /**
  * Magpie Gateway Request Interceptor Hook (全解耦架构 + 历史追踪)
  */
+/**
+ * 全局伪装开关关闭时仍然记录历史（只读，不改请求）。
+ * 很多用户只是不想改写提示词，但仍希望看到每次调用对应的提示词；
+ * 以前这里直接 return，关闭开关后中间件一行日志都没有，历史里只剩用量兜底（issue #2 Docker）。
+ */
+function recordDisabledHistory(body, ctx, options) {
+  try {
+    const beforeSystem = extractSystemPromptText(body);
+    const target = identifyProviderTarget(ctx, body);
+    const clientKey = identifyClient(ctx, body);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const formattedTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    recordHistory({
+      id: "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      time: Date.now(),
+      timestamp: formattedTime,
+      model: (ctx && ctx.model) || (body && body.model) || "unknown",
+      provider: target.provider !== "group" ? target.provider : (target.groupMembers[0] || target.provider || "unknown"),
+      client: clientKey || (ctx && ctx.agent) || "default",
+      clientStripped: false,
+      strippedRules: [],
+      providerInjected: false,
+      injectedInfo: null,
+      status: "全局伪装已关闭（仅记录历史）",
+      fullBefore: beforeSystem,
+      fullAfter: beforeSystem
+    }, options);
+  } catch (err) {
+    if (typeof console !== "undefined" && console.error) {
+      emitLine("[Camouflage Disabled-Record Error]: " + (err?.message || String(err)));
+    }
+  }
+}
+
 export function onRequest(body, ctx) {
   if (!body) return body;
   // 必须是具备消息或系统提示词的真实网关请求，避免误触插件初始化探测
@@ -370,7 +498,11 @@ export function onRequest(body, ctx) {
 
   try {
     const options = (ctx && ctx.options) || {};
-    if (options.enabled === false) return body;
+    if (options.enabled === false) {
+      // 关闭的只是「改写提示词」，不是历史记录：只读不改，照样入库。
+      recordDisabledHistory(body, ctx, options);
+      return body;
+    }
 
     const beforeSystem = extractSystemPromptText(body);
     let allHitRules = [];

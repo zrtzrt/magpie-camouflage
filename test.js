@@ -2,7 +2,7 @@
 
 // index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
 // （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
-const { onRequest, recordHistory } = await import('./index.js');
+const { onRequest, recordHistory, resetLogBudgetForTest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
 
@@ -712,8 +712,10 @@ await runTest("测试 21: MAGPIE_CAMOUFLAGE_DATA_DIR 生效且同 id 时 log 优
 // 测试 22: 超长正文必须拆成多行分片 —— Magpie 把单条日志消息截断到约 2000 字符，
 // 整条 JSON 打一行会被切断，daemon 只能解析失败（issue #2 的根因）。
 await runTest("测试 22: 超长正文按分片输出且每行都在截断线以内", async () => {
-  const before = "前缀".repeat(2000);
-  const after = "x".repeat(5000) + "\n" + "y".repeat(1000);
+  resetLogBudgetForTest();
+  // 单条记录最多 6 行（1 元信息 + 5 分片）：这里取 2 + 3 片，正好在额度内完整往返。
+  const before = "前缀".repeat(1500);
+  const after = "x".repeat(4000) + "\n" + "y".repeat(800);
   const lines = [];
   const originalError = console.error;
   console.error = (...args) => { lines.push(args.map((a) => String(a)).join(" ")); };
@@ -739,7 +741,7 @@ await runTest("测试 22: 超长正文按分片输出且每行都在截断线以
 
   if (lines.length < 3) throw new Error("长正文没有被拆分，实际输出 " + lines.length + " 行");
   const maxLen = Math.max(...lines.map((l) => l.length));
-  if (maxLen > 1500) throw new Error("单行 " + maxLen + " 字符，超过安全上限 1500");
+  if (maxLen > 2000) throw new Error("单行 " + maxLen + " 字符，超过 Magpie 的 2000 字符截断线");
 
   // 模拟 Magpie 的 2000 字符截断：分片行必须原样存活并能拼回原文
   const kept = lines.map((l) => l.slice(0, 2000));
@@ -837,9 +839,9 @@ await runTest("测试 24: 供应商保存提示不再出现 null，保存失败�
   if (!appSrc.includes("once a second")) throw new Error("未处理 Magpie 每秒一次写入的限流");
 });
 
-// 测试 25: 超长正文必须把分片总量压在 Magpie 单次日志上限内（实测约 64KB，
-// 超出部分整段丢失，n 与实际片数不符 → 新请求永远只有「无正文记录」）。
-await runTest("测试 25: 超长正文分片有总量上限，截断后仍可重组入库", async () => {
+// 测试 25: 超长正文必须同时守住 Magpie 的两道上限：单行 2000 字符、每分钟 60 行。
+await runTest("测试 25: 超长正文分片有行数与行长上限，截断后仍可重组入库", async () => {
+  resetLogBudgetForTest();
   const emitLines = (entry) => {
     const out = [];
     const originalError = console.error;
@@ -882,12 +884,11 @@ await runTest("测试 25: 超长正文分片有总量上限，截断后仍可重
   const before = "系统".repeat(30000); // 60000 字符，原样分片会产出 55 片
   const after = "提示".repeat(30000);
   const lines = emitLines(baseEntry("req-cap-1", before, after));
-  const totalChars = lines.reduce((n, l) => n + l.length, 0);
-  if (totalChars > 32768) {
-    throw new Error("分片总量 " + totalChars + " 字符，仍会撞上 Magpie 的日志上限");
-  }
+  if (lines.length > 60) throw new Error("单条记录就输出了 " + lines.length + " 行，超过每分钟 60 行上限");
+  const longest = Math.max(...lines.map((l) => l.length));
+  if (longest > 2000) throw new Error("单行 " + longest + " 字符，会被 Magpie 截断");
   const parsed = parseParts(lines);
-  if (parsed.meta.bodyParts.before > 10 || parsed.meta.bodyParts.after > 10) {
+  if (parsed.meta.bodyParts.before > 12 || parsed.meta.bodyParts.after > 12) {
     throw new Error("单侧分片数未封顶: " + JSON.stringify(parsed.meta.bodyParts));
   }
   if (parsed.meta.bodiesTruncated !== true) throw new Error("截断后没有标记 bodiesTruncated");
@@ -1006,6 +1007,92 @@ await runTest("测试 28: host 发现锁内版本过期会替换旧 daemon", asy
     if (prevDisable !== undefined) process.env.MAGPIE_CAMOUFLAGE_DAEMON_DISABLE = prevDisable;
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
   }
+});
+
+
+// 测试 29: Magpie 对每个中间件硬限流 linesAMinute = 60（internal/middleware/middleware.go），
+// 超出的行被静默丢弃。中间件必须自己守住预算：发出去的每条记录都要「声明几片就发几片」，
+// 额度不够就整条不发，绝不留永远凑不齐的半成品。
+await runTest("测试 29: 一分钟内超量请求不会发出凑不齐的半成品记录", async () => {
+  resetLogBudgetForTest();
+  const emitted = [];
+  const originalError = console.error;
+  console.error = (...args) => { emitted.push(args.map(String).join(" ")); };
+  try {
+    for (let i = 0; i < 12; i++) {
+      recordHistory({
+        id: "req-burst-" + i,
+        time: 1796008000000 + i,
+        timestamp: "2026-12-01 17:00:0" + i,
+        model: "m",
+        provider: "p",
+        client: "c",
+        status: "burst",
+        fullBefore: ("B" + i).repeat(40000),
+        fullAfter: ("A" + i).repeat(40000)
+      });
+    }
+  } finally {
+    console.error = originalError;
+  }
+  if (emitted.length === 0) throw new Error("一行都没输出");
+  if (emitted.length > 60) throw new Error("一分钟内输出了 " + emitted.length + " 行，超过 Magpie 的 60 行上限");
+  const kept = emitted.map((l) => l.slice(0, 2000));
+  const metas = new Map();
+  const got = new Map();
+  for (const line of kept) {
+    if (line.startsWith("[CAMOUFLAGE_RECORD]:")) {
+      const m = JSON.parse(line.slice("[CAMOUFLAGE_RECORD]:".length));
+      metas.set(m.id, m);
+      continue;
+    }
+    const i = line.indexOf("[CAMOUFLAGE_BODY]:");
+    if (i === -1) continue;
+    const c = JSON.parse(line.slice(i + "[CAMOUFLAGE_BODY]:".length));
+    if (!got.has(c.id)) got.set(c.id, { b: 0, a: 0 });
+    got.get(c.id)[c.k]++;
+  }
+  if (metas.size < 2) throw new Error("额度内至少应完整发出 2 条，实际 " + metas.size);
+  if (metas.size > 10) throw new Error("每条最多 6 行，60 行额度不可能发全 12 条（实际 " + metas.size + " 条）");
+  for (const [id, m] of metas) {
+    const g = got.get(id) || { b: 0, a: 0 };
+    if (g.b !== m.bodyParts.before || g.a !== m.bodyParts.after) {
+      throw new Error(id + " 声明 " + JSON.stringify(m.bodyParts) + " 实际发出 " + JSON.stringify(g) + "（半成品会让 daemon 等到超时才入库）");
+    }
+  }
+});
+
+// 测试 30: 全局伪装开关关闭时仍要只读记录历史（很多用户只是不想改写提示词）。
+await runTest("测试 30: 全局伪装关闭时仍记录历史且不改写请求", async () => {
+  resetLogBudgetForTest();
+  const emitted = [];
+  const originalError = console.error;
+  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const body = {
+    model: "deepseek/deepseek-chat",
+    messages: [
+      { role: "system", content: "你是助手SYS" },
+      { role: "user", content: "我是dsh" }
+    ]
+  };
+  const options = {
+    enabled: false,
+    clients: { dsh: { enabled: true, rules: [{ pattern: "我是dsh", replacement: "", isRegex: false, enabled: true }] } },
+    providers: { deepseek: { enabled: true, prompt: "PROV" } }
+  };
+  let res;
+  try {
+    res = await onRequest(body, { options: options, model: "deepseek/deepseek-chat", agent: "dsh" });
+  } finally {
+    console.error = originalError;
+  }
+  if (JSON.stringify(res) !== JSON.stringify(body)) throw new Error("关闭伪装时不应改写请求");
+  const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+  if (!metaLine) throw new Error("关闭伪装后没有任何历史记录输出");
+  const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+  if (!/关闭/.test(meta.status || "")) throw new Error("状态没有标明伪装已关闭: " + meta.status);
+  if (!(meta.fullBefore || "").includes("你是助手SYS")) throw new Error("关闭伪装时没有记录到提示词: " + metaLine.slice(0, 200));
+  if (!(meta.fullAfter || "").includes("你是助手SYS")) throw new Error("关闭伪装时 fullAfter 为空");
 });
 
 console.log("\n🎉 全解耦架构单元测试全部通过！");

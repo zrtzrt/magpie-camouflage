@@ -820,7 +820,9 @@ function getOrCreateLogTailState(filePath, startAtEnd = false) {
 // —— 否则整条 JSON 被切断，历史记录只剩 usage 兜底，页面上读不到提示词（issue #2）。
 const RECORD_TAG = "[CAMOUFLAGE_RECORD]:";
 const BODY_TAG = "[CAMOUFLAGE_BODY]:";
-const PENDING_TTL_MS = 120000;
+// 分片由中间件在同一次请求里同步发出，几秒内没收齐就永远不会到了；
+// 15 秒足够跨过一次日志写入延迟，又不会让「部分正文」在页面上空等两分钟。
+const PENDING_TTL_MS = 15000;
 const MAX_BODY_CHARS = 200000;
 
 const pendingBodies = new Map();
