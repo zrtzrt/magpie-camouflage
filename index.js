@@ -298,6 +298,86 @@ function cleanClientText(text, rules, hitSet) {
   return result;
 }
 
+/** 从 Anthropic / OpenAI / Responses / Gemini 的不同 content 结构中取出纯文本 */
+function textFromContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map(function (part) {
+      if (typeof part === "string") return part;
+      if (part && typeof part.text === "string") return part.text;
+      if (part && typeof part.content === "string") return part.content;
+      return "";
+    }).filter(Boolean).join("\n");
+  }
+  if (content && typeof content.text === "string") return content.text;
+  return "";
+}
+
+/** 浅层收集请求体里所有非空字符串，用于判断这到底是不是一条真实请求 */
+function collectTexts(value, out, depth) {
+  const result = out || [];
+  const level = depth || 0;
+  if (level > 12 || value === null || value === undefined) return result;
+  if (typeof value === "string") {
+    if (value) result.push(value);
+    return result;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) collectTexts(value[i], result, level + 1);
+    return result;
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) collectTexts(value[keys[i]], result, level + 1);
+  }
+  return result;
+}
+
+/** 是否带任何文本内容：没有文本的是初始化探测/空请求，不记历史（issue #2） */
+function hasRequestText(body) {
+  return !!body && typeof body === "object" && collectTexts(body).some(function (text) {
+    return text.trim().length > 0;
+  });
+}
+
+/** 对任意 JSON 结构递归清洗文本字段（Responses 的 input、Gemini 的 contents 等） */
+function cleanTextValue(value, rules, hitSet, depth) {
+  const level = depth || 0;
+  if (level > 12) return value;
+  if (typeof value === "string") return cleanClientText(value, rules, hitSet);
+  if (Array.isArray(value)) {
+    return value.map(function (item) { return cleanTextValue(item, rules, hitSet, level + 1); });
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      out[keys[i]] = cleanTextValue(value[keys[i]], rules, hitSet, level + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function combineInjection(existing, injection, pos) {
+  const old = typeof existing === "string" ? existing : "";
+  if (!old) return injection;
+  return pos === "append" ? old + "\n\n" + injection : injection + "\n\n" + old;
+}
+
+/** 把注入加进 content 数组的第一段文本；没有文本段就插一段新的 */
+function injectIntoContentArray(content, injection, pos) {
+  const part = content.find(function (p) { return p && typeof p.text === "string"; });
+  if (part) {
+    part.text = combineInjection(part.text, injection, pos);
+  } else if (pos === "append") {
+    content.push({ type: "text", text: injection });
+  } else {
+    content.unshift({ type: "text", text: injection });
+  }
+  return content;
+}
+
 /**
  * 递归清洗请求体中所有包含客户端特征的消息与系统指令
  */
@@ -319,7 +399,19 @@ function applyClientRulesToBody(body, rules) {
     }
   }
 
-  // 2. OpenAI 格式的 messages
+  // 2. Responses（instructions / input）与 Gemini（systemInstruction / contents）
+  const extraFields = ["instructions", "input", "contents"];
+  for (let i = 0; i < extraFields.length; i++) {
+    const field = extraFields[i];
+    if (body[field] !== undefined) {
+      body[field] = cleanTextValue(body[field], rules, hitSet);
+    }
+  }
+  if (body.systemInstruction !== undefined) {
+    body.systemInstruction = cleanTextValue(body.systemInstruction, rules, hitSet);
+  }
+
+  // 3. OpenAI 格式的 messages
   if (Array.isArray(body.messages)) {
     body.messages = body.messages.map(function (msg) {
       if (!msg || !msg.content) return msg;
@@ -367,7 +459,63 @@ function applyProviderInjectionToBody(body, prompt, position) {
     }
     return true;
   }
-  // 2. OpenAI / Chat Completions 协议
+  // 2. Responses 协议：instructions 是 system 等价物；没有它就往 input 首项加 system 消息
+  if (body.instructions !== undefined || body.input !== undefined) {
+    if (body.instructions !== undefined) {
+      body.instructions = combineInjection(body.instructions, injection, pos);
+      return true;
+    }
+    if (typeof body.input === "string") {
+      body.input = combineInjection(body.input, injection, pos);
+      return true;
+    }
+    if (Array.isArray(body.input)) {
+      const sys = body.input.find(function (m) { return m && m.role === "system"; });
+      if (sys) {
+        if (typeof sys.content === "string") {
+          sys.content = combineInjection(sys.content, injection, pos);
+        } else if (Array.isArray(sys.content)) {
+          injectIntoContentArray(sys.content, injection, pos);
+        } else {
+          sys.content = injection;
+        }
+      } else if (pos === "append") {
+        body.input.push({ role: "system", content: injection });
+      } else {
+        body.input.unshift({ role: "system", content: injection });
+      }
+      return true;
+    }
+    return false;
+  }
+  // 3. Gemini：systemInstruction.parts / contents[].parts
+  if (body.systemInstruction !== undefined || body.contents !== undefined) {
+    if (body.systemInstruction && Array.isArray(body.systemInstruction.parts)) {
+      const parts = body.systemInstruction.parts;
+      const first = parts.find(function (p) { return p && typeof p.text === "string"; });
+      if (first) {
+        first.text = combineInjection(first.text, injection, pos);
+      } else if (pos === "append") {
+        parts.push({ text: injection });
+      } else {
+        parts.unshift({ text: injection });
+      }
+      return true;
+    }
+    if (Array.isArray(body.contents)) {
+      if (body.contents.length === 0) {
+        body.contents.push({ role: "user", parts: [{ text: injection }] });
+        return true;
+      }
+      const firstTurn = body.contents[0];
+      if (firstTurn && Array.isArray(firstTurn.parts)) {
+        injectIntoContentArray(firstTurn.parts, injection, pos);
+        return true;
+      }
+    }
+    return false;
+  }
+  // 4. OpenAI / Chat Completions 协议
   else if (Array.isArray(body.messages)) {
     let systemMsgIndex = -1;
     for (let j = 0; j < body.messages.length; j++) {
@@ -400,19 +548,40 @@ function applyProviderInjectionToBody(body, prompt, position) {
  * 提取当前请求的 System Prompt 文本表示
  */
 function extractSystemPromptText(body) {
-  if (!body) return "";
-  if (typeof body.system === "string") return body.system;
-  if (Array.isArray(body.system)) {
-    return body.system.map(p => (p && p.text) || "").join("\n");
+  if (!body || typeof body !== "object") return "";
+  if (body.system !== undefined) {
+    const anthropic = textFromContent(body.system);
+    if (anthropic) return anthropic;
+  }
+  if (typeof body.instructions === "string" && body.instructions) return body.instructions;
+  if (body.systemInstruction !== undefined) {
+    const gemini = textFromContent(body.systemInstruction && body.systemInstruction.parts);
+    if (gemini) return gemini;
   }
   if (Array.isArray(body.messages)) {
     const sys = body.messages.find(m => m && m.role === "system");
     if (sys) {
-      if (typeof sys.content === "string") return sys.content;
-      if (Array.isArray(sys.content)) {
-        return sys.content.map(p => (p && p.text) || "").join("\n");
-      }
+      const chat = textFromContent(sys.content);
+      if (chat) return chat;
     }
+  }
+  if (body.input !== undefined) {
+    if (typeof body.input === "string") return body.input;
+    if (Array.isArray(body.input)) {
+      const sys = body.input.find(m => m && m.role === "system");
+      if (sys) {
+        const responses = textFromContent(sys.content);
+        if (responses) return responses;
+      }
+      return body.input.map(function (item) {
+        if (typeof item === "string") return item;
+        return textFromContent(item && item.content);
+      }).filter(Boolean).join("\n");
+    }
+  }
+  if (Array.isArray(body.contents)) {
+    const first = body.contents[0];
+    return textFromContent(first && first.parts);
   }
   return "";
 }
@@ -523,8 +692,10 @@ function recordDisabledHistory(body, ctx, options) {
 
 export function onRequest(body, ctx) {
   if (!body) return body;
-  // 必须是具备消息或系统提示词的真实网关请求，避免误触插件初始化探测
-  if (!body.messages && !body.system) return body;
+  // 必须带任何文本：没有文本的是初始化探测/空请求，不记历史。
+  // 协议不限于 messages/system —— Responses 用 input/instructions、
+  // Gemini 用 contents/systemInstruction（issue #2：这类请求此前被直接跳过）。
+  if (!hasRequestText(body)) return body;
 
   try {
     const options = (ctx && ctx.options) || {};

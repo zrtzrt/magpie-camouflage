@@ -1100,3 +1100,75 @@ await runTest("测试 30: 全局伪装关闭时仍记录历史且不改写请求
 });
 
 console.log("\n🎉 全解耦架构单元测试全部通过！");
+
+// 测试 31: Magpie 以 agent 原生 API 调用 onRequest；Responses（input/instructions）
+// 与 Gemini（contents/systemInstruction）此前会被入口守卫直接跳过，表现为
+// 「调用计数在涨、日志里却没有任何 CAMOUFLAGE 记录」（issue #2）。
+await runTest("测试 31: Responses 与 Gemini 请求也能记录并注入历史", async () => {
+  resetLogBudgetForTest();
+  const runCase = async (name, body, options) => {
+    const emitted = [];
+    const originalError = console.error;
+    console.error = (...args) => emitted.push(args.map(String).join(" "));
+    try {
+      const res = await onRequest(structuredClone(body), {
+        options: options,
+        agent: "dsh",
+        model: body.model || "m"
+      });
+      const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+      if (!metaLine) throw new Error(name + " 没有输出 CAMOUFLAGE_RECORD（仍被门卫跳过？）");
+      const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+      return { meta: meta, res: res };
+    } finally {
+      console.error = originalError;
+    }
+  };
+  const clientRule = { pattern: "我是dsh", replacement: "", isRegex: false, enabled: true };
+  const providerRule = { enabled: true, prompt: "PROV", position: "prepend" };
+  const options = {
+    enabled: true,
+    clients: { dsh: { enabled: true, rules: [clientRule] } },
+    providers: { deepseek: providerRule }
+  };
+
+  const r1 = await runCase("Responses-instructions", {
+    model: "deepseek/deepseek-chat",
+    instructions: "系统SYS 我是dsh",
+    input: [{ role: "user", content: "你好" }]
+  }, options);
+  if (!(r1.meta.fullBefore || "").includes("系统SYS")) throw new Error("Responses before 没取到 instructions");
+  if (r1.meta.status !== "双向替换成功") throw new Error("Responses 状态不对: " + r1.meta.status);
+  if (!String(r1.res.instructions).startsWith("PROV")) throw new Error("Responses instructions 没注入: " + r1.res.instructions);
+  if (String(r1.res.instructions).includes("我是dsh")) throw new Error("Responses instructions 没清洗");
+
+  const r2 = await runCase("Responses-input-array", {
+    model: "deepseek/deepseek-chat",
+    input: [
+      { role: "system", content: "系统SYS 我是dsh" },
+      { role: "user", content: "你好" }
+    ]
+  }, options);
+  if (!(r2.meta.fullBefore || "").includes("系统SYS")) throw new Error("Responses input-array before 没取到 system: " + r2.meta.fullBefore);
+  if (!String(r2.res.input[0].content).startsWith("PROV")) throw new Error("Responses input 没注入: " + JSON.stringify(r2.res.input[0]));
+  if (String(r2.res.input[0].content).includes("我是dsh")) throw new Error("Responses input 没清洗");
+
+  const r3 = await runCase("Gemini", {
+    model: "deepseek/deepseek-chat",
+    systemInstruction: { parts: [{ text: "系统SYS 我是dsh" }] },
+    contents: [{ role: "user", parts: [{ text: "你好" }] }]
+  }, options);
+  if (!(r3.meta.fullBefore || "").includes("系统SYS")) throw new Error("Gemini before 没取到 systemInstruction");
+  if (!String(r3.res.systemInstruction.parts[0].text).startsWith("PROV")) throw new Error("Gemini 没注入: " + JSON.stringify(r3.res.systemInstruction));
+  if (String(r3.res.systemInstruction.parts[0].text).includes("我是dsh")) throw new Error("Gemini 没清洗");
+
+  const off = await runCase("Responses-disabled", {
+    model: "deepseek/deepseek-chat",
+    instructions: "系统SYS",
+    input: []
+  }, { enabled: false, clients: {}, providers: {} });
+  if (!/关闭/.test(off.meta.status || "")) throw new Error("Responses 关闭状态不对: " + off.meta.status);
+  if (!(off.meta.fullBefore || "").includes("系统SYS")) throw new Error("Responses 关闭时没记录 instructions");
+});
+
+ console.log("\n🎉 全解耦架构单元测试全部通过！");

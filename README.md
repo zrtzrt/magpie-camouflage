@@ -17,7 +17,7 @@
 ## ⚠️ 重要声明与风险警示 (Risk Warning & Disclaimer)
 
 > [!CAUTION]
-> **本插件仅在应用层（Application Layer）对请求体中的提示词（System Prompt、Messages）进行文本附加与特征词剔除。**
+> **本插件仅在应用层（Application Layer）对请求体中的提示词（System Prompt、Messages、Responses 的 instructions/input、Gemini 的 systemInstruction/contents）进行文本附加与特征词剔除。**
 >
 > **请务必知悉：大模型供应商依然可以通过诸多底层网络协议指纹和行为特征识别非官方客户端，包括但不限于：**
 > 1. **TLS / 网络传输层指纹（JA3 / JA4 / ClientHello）**：官方客户端（基于特定版本的 Electron、Chromium、Node 或 Go BoringSSL 编译构建）拥有不可篡改的加密套件序列（Cipher Suites）、扩展序列（Extensions）、ALPN 顺序与握手特征，这些传输层指纹无法单纯通过代理或修改请求头伪造。
