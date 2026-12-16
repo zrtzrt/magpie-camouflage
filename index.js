@@ -340,6 +340,14 @@ function hasRequestText(body) {
   });
 }
 
+// 这些字段是协议结构（角色、类型、调用 id、签名等），不是提示词正文：
+// 递归清洗时必须原样保留，否则一条规则误匹配 "user" 之类的词就会把请求改坏。
+const STRUCTURAL_KEYS = {
+  role: 1, type: 1, id: 1, call_id: 1, tool_call_id: 1, item_id: 1, response_id: 1,
+  previous_response_id: 1, status: 1, signature: 1, thoughtSignature: 1, thought_signature: 1,
+  name: 1, tool_name: 1, mime_type: 1, media_type: 1, format: 1
+};
+
 /** 对任意 JSON 结构递归清洗文本字段（Responses 的 input、Gemini 的 contents 等） */
 function cleanTextValue(value, rules, hitSet, depth) {
   const level = depth || 0;
@@ -352,7 +360,12 @@ function cleanTextValue(value, rules, hitSet, depth) {
     const out = {};
     const keys = Object.keys(value);
     for (let i = 0; i < keys.length; i++) {
-      out[keys[i]] = cleanTextValue(value[keys[i]], rules, hitSet, level + 1);
+      const key = keys[i];
+      if (Object.prototype.hasOwnProperty.call(STRUCTURAL_KEYS, key)) {
+        out[key] = value[key];
+        continue;
+      }
+      out[key] = cleanTextValue(value[key], rules, hitSet, level + 1);
     }
     return out;
   }
@@ -365,15 +378,15 @@ function combineInjection(existing, injection, pos) {
   return pos === "append" ? old + "\n\n" + injection : injection + "\n\n" + old;
 }
 
-/** 把注入加进 content 数组的第一段文本；没有文本段就插一段新的 */
-function injectIntoContentArray(content, injection, pos) {
+/** 把注入加进 content 数组的第一段文本；没有文本段就插一段新的（fallbackPart 按协议给出） */
+function injectIntoContentArray(content, injection, pos, fallbackPart) {
   const part = content.find(function (p) { return p && typeof p.text === "string"; });
   if (part) {
     part.text = combineInjection(part.text, injection, pos);
-  } else if (pos === "append") {
-    content.push({ type: "text", text: injection });
   } else {
-    content.unshift({ type: "text", text: injection });
+    const block = fallbackPart || { type: "text", text: injection };
+    if (pos === "append") content.push(block);
+    else content.unshift(block);
   }
   return content;
 }
@@ -420,7 +433,7 @@ function applyClientRulesToBody(body, rules) {
         return Object.assign({}, msg, { content: cleanClientText(msg.content, rules, hitSet) });
       } else if (Array.isArray(msg.content)) {
         const newContent = msg.content.map(function (part) {
-          if (part && part.type === "text" && typeof part.text === "string") {
+          if (part && typeof part.text === "string") {
             return Object.assign({}, part, { text: cleanClientText(part.text, rules, hitSet) });
           }
           return part;
@@ -441,41 +454,40 @@ function applyProviderInjectionToBody(body, prompt, position) {
   if (!body || typeof prompt !== "string") return false;
   const injection = prompt.trim();
   if (!injection) return false;
-  const pos = position || "prepend";
+  const pos = position === "append" ? "append" : "prepend";
 
   // 1. Anthropic 协议
   if (body.system !== undefined) {
     if (typeof body.system === "string") {
-      body.system = pos === "append" ? body.system + "\n\n" + injection : injection + "\n\n" + body.system;
+      body.system = combineInjection(body.system, injection, pos);
     } else if (Array.isArray(body.system)) {
       const injectBlock = { type: "text", text: injection };
-      if (pos === "append") {
-        body.system.push(injectBlock);
-      } else {
-        body.system.unshift(injectBlock);
-      }
+      if (pos === "append") body.system.push(injectBlock);
+      else body.system.unshift(injectBlock);
     } else {
       body.system = injection;
     }
     return true;
   }
-  // 2. Responses 协议：instructions 是 system 等价物；没有它就往 input 首项加 system 消息
+
+  // 2. Responses 协议：instructions 才是 system 等价物
   if (body.instructions !== undefined || body.input !== undefined) {
     if (body.instructions !== undefined) {
       body.instructions = combineInjection(body.instructions, injection, pos);
       return true;
     }
     if (typeof body.input === "string") {
-      body.input = combineInjection(body.input, injection, pos);
+      // 没有 instructions 时，伪装指令属于系统层：写入 instructions，而不是混进用户输入
+      body.instructions = injection;
       return true;
     }
     if (Array.isArray(body.input)) {
-      const sys = body.input.find(function (m) { return m && m.role === "system"; });
+      const sys = body.input.find(function (m) { return m && (m.role === "system" || m.role === "developer"); });
       if (sys) {
         if (typeof sys.content === "string") {
           sys.content = combineInjection(sys.content, injection, pos);
         } else if (Array.isArray(sys.content)) {
-          injectIntoContentArray(sys.content, injection, pos);
+          injectIntoContentArray(sys.content, injection, pos, { type: "input_text", text: injection });
         } else {
           sys.content = injection;
         }
@@ -488,10 +500,16 @@ function applyProviderInjectionToBody(body, prompt, position) {
     }
     return false;
   }
-  // 3. Gemini：systemInstruction.parts / contents[].parts
+
+  // 3. Gemini：systemInstruction.parts 才是系统指令；没有就新建，不塞进用户首轮 contents
   if (body.systemInstruction !== undefined || body.contents !== undefined) {
-    if (body.systemInstruction && Array.isArray(body.systemInstruction.parts)) {
-      const parts = body.systemInstruction.parts;
+    const si = body.systemInstruction;
+    if (typeof si === "string") {
+      body.systemInstruction = { parts: [{ text: combineInjection(si, injection, pos) }] };
+      return true;
+    }
+    if (si && Array.isArray(si.parts)) {
+      const parts = si.parts;
       const first = parts.find(function (p) { return p && typeof p.text === "string"; });
       if (first) {
         first.text = combineInjection(first.text, injection, pos);
@@ -502,41 +520,39 @@ function applyProviderInjectionToBody(body, prompt, position) {
       }
       return true;
     }
-    if (Array.isArray(body.contents)) {
-      if (body.contents.length === 0) {
-        body.contents.push({ role: "user", parts: [{ text: injection }] });
-        return true;
-      }
-      const firstTurn = body.contents[0];
-      if (firstTurn && Array.isArray(firstTurn.parts)) {
-        injectIntoContentArray(firstTurn.parts, injection, pos);
-        return true;
-      }
+    if (si && typeof si === "object" && typeof si.text === "string") {
+      si.text = combineInjection(si.text, injection, pos);
+      return true;
+    }
+    if (body.contents !== undefined) {
+      body.systemInstruction = { parts: [{ text: injection }] };
+      return true;
     }
     return false;
   }
+
   // 4. OpenAI / Chat Completions 协议
-  else if (Array.isArray(body.messages)) {
+  if (Array.isArray(body.messages)) {
     let systemMsgIndex = -1;
     for (let j = 0; j < body.messages.length; j++) {
-      if (body.messages[j] && body.messages[j].role === "system") {
+      const role = body.messages[j] && body.messages[j].role;
+      if (role === "system" || role === "developer") {
         systemMsgIndex = j;
         break;
       }
     }
-
     if (systemMsgIndex !== -1) {
       const existingMsg = body.messages[systemMsgIndex];
       if (typeof existingMsg.content === "string") {
-        existingMsg.content = pos === "append"
-          ? existingMsg.content + "\n\n" + injection
-          : injection + "\n\n" + existingMsg.content;
+        existingMsg.content = combineInjection(existingMsg.content, injection, pos);
+      } else if (Array.isArray(existingMsg.content)) {
+        // 之前这里只处理字符串：数组 content 时什么也没注入，却仍返回 true 并记成「附加成功」
+        injectIntoContentArray(existingMsg.content, injection, pos, { type: "text", text: injection });
+      } else {
+        existingMsg.content = injection;
       }
     } else {
-      body.messages.unshift({
-        role: "system",
-        content: injection,
-      });
+      body.messages.unshift({ role: "system", content: injection });
     }
     return true;
   }
@@ -555,11 +571,12 @@ function extractSystemPromptText(body) {
   }
   if (typeof body.instructions === "string" && body.instructions) return body.instructions;
   if (body.systemInstruction !== undefined) {
+    if (typeof body.systemInstruction === "string" && body.systemInstruction) return body.systemInstruction;
     const gemini = textFromContent(body.systemInstruction && body.systemInstruction.parts);
     if (gemini) return gemini;
   }
   if (Array.isArray(body.messages)) {
-    const sys = body.messages.find(m => m && m.role === "system");
+    const sys = body.messages.find(m => m && (m.role === "system" || m.role === "developer"));
     if (sys) {
       const chat = textFromContent(sys.content);
       if (chat) return chat;
@@ -568,7 +585,7 @@ function extractSystemPromptText(body) {
   if (body.input !== undefined) {
     if (typeof body.input === "string") return body.input;
     if (Array.isArray(body.input)) {
-      const sys = body.input.find(m => m && m.role === "system");
+      const sys = body.input.find(m => m && (m.role === "system" || m.role === "developer"));
       if (sys) {
         const responses = textFromContent(sys.content);
         if (responses) return responses;
@@ -653,6 +670,48 @@ function identifyProviderTarget(ctx, body) {
 }
 
 /**
+ * 按「真实供应商」挑选供应商提示词配置。
+ * Magpie 的 onRequest ctx 只有 protocol/model/stream/path/agent/caller —— 没有 provider；
+ * ctx.provider（{ id, name, account, model, origin }）只在 onProvider 里给出。
+ * 旧代码在 onRequest 用 ctx.provider || model 猜供应商，agent 原生请求的 model 常是
+ * "auto-minimax-m4" 这类路由别名，猜出来的 provider 永远匹配不上 providers 配置。
+ * 这里在 onProvider 用 ctx.provider 的 id / account / name 精确匹配；
+ * 路由组专属配置仍优先于供应商配置，最后才落到通配符 "*"。
+ */
+function selectProviderConfig(providersMap, target, providerInfo) {
+  if (!providersMap || typeof providersMap !== "object") return null;
+  const enabledConf = function (key) {
+    const conf = providersMap[key];
+    return conf && conf.enabled ? { key: key, conf: conf } : null;
+  };
+  if (target && target.isRoutingGroup && target.routingGroupId) {
+    const groupHit = enabledConf("group/" + target.routingGroupId) || enabledConf(target.routingGroupId);
+    if (groupHit) return groupHit;
+  }
+  const keys = [];
+  const addKey = function (value) {
+    if (typeof value !== "string") return;
+    const raw = value.trim();
+    if (!raw) return;
+    if (keys.indexOf(raw) === -1) keys.push(raw);
+    const lower = raw.toLowerCase();
+    if (keys.indexOf(lower) === -1) keys.push(lower);
+  };
+  if (providerInfo && typeof providerInfo === "object") {
+    addKey(providerInfo.id);
+    addKey(providerInfo.account);
+    addKey(providerInfo.name);
+  } else if (target && target.provider) {
+    addKey(target.provider);
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const hit = enabledConf(keys[i]);
+    if (hit) return hit;
+  }
+  return enabledConf("*");
+}
+
+/**
  * Magpie Gateway Request Interceptor Hook (全解耦架构 + 历史追踪)
  */
 /**
@@ -707,7 +766,6 @@ export function onRequest(body, ctx) {
 
     const beforeSystem = extractSystemPromptText(body);
     let allHitRules = [];
-    let injectedInfo = null;
 
     // -----------------------------------------------------------
     // 步骤一：客户端解耦过滤（所有客户端发出的，都去掉/替换）
@@ -727,37 +785,34 @@ export function onRequest(body, ctx) {
       }
     }
 
-    // -----------------------------------------------------------
-    // 步骤二：供应商解耦附加（所有发往该供应商的，都加上）
-    // -----------------------------------------------------------
     const target = identifyProviderTarget(ctx, body);
     const providersMap = options.providers || {};
 
-    let matchedConf = null;
-    let matchedKey = null;
-
-    // 1. 如果是路由组，优先查找路由组专属配置（如 "group/deepseek-v4.1-flash" 或 "deepseek-v4.1-flash"）
-    if (target.isRoutingGroup) {
-      if (providersMap["group/" + target.routingGroupId]?.enabled) {
-        matchedKey = "group/" + target.routingGroupId;
-        matchedConf = providersMap[matchedKey];
-      } else if (providersMap[target.routingGroupId]?.enabled) {
-        matchedKey = target.routingGroupId;
-        matchedConf = providersMap[matchedKey];
-      }
+    // -----------------------------------------------------------
+    // 步骤二：供应商解耦附加（所有发往该供应商的，都加上）
+    // -----------------------------------------------------------
+    // Magpie 宿主（ctx.protocol 一定存在）在 onRequest 阶段还不知道请求最终发往哪个供应商：
+    // ctx.provider 只在 onProvider 里给出。这里只做客户端清洗并把上下文存进 ctx.state，
+    // 真正的供应商匹配、提示词注入与历史记录放到 onProvider，用真实 ctx.provider 精确匹配。
+    const hostManaged = !!(ctx && typeof ctx.protocol === "string");
+    if (hostManaged && ctx.state && typeof ctx.state === "object") {
+      ctx.state.camouflage = {
+        pending: true,
+        beforeSystem: beforeSystem,
+        clientKey: clientKey,
+        agent: (ctx && ctx.agent) || "",
+        hits: allHitRules,
+        target: target,
+        model: (ctx && ctx.model) || (body && body.model) || "unknown"
+      };
+      return body;
     }
 
-    // 2. 查找直接服务提供商配置（如 "workbuddy", "antigravity"）
-    if (!matchedConf && target.provider && providersMap[target.provider]?.enabled) {
-      matchedKey = target.provider;
-      matchedConf = providersMap[matchedKey];
-    }
-
-    // 3. 全局通配符配置
-    if (!matchedConf && providersMap["*"]?.enabled) {
-      matchedKey = "*";
-      matchedConf = providersMap["*"];
-    }
+    // 兼容旧宿主 / 单元测试直接调用 onRequest：没有 ctx.protocol 时仍按 model 前缀尽力匹配
+    const legacyMatch = selectProviderConfig(providersMap, target, ctx && ctx.provider);
+    const matchedKey = legacyMatch ? legacyMatch.key : null;
+    const matchedConf = legacyMatch ? legacyMatch.conf : null;
+    let injectedInfo = null;
 
     if (matchedConf && matchedConf.prompt && matchedConf.prompt.trim()) {
       const ok = applyProviderInjectionToBody(body, matchedConf.prompt, matchedConf.position);
@@ -817,5 +872,77 @@ export function onRequest(body, ctx) {
     }
   }
 
+  return body;
+}
+
+/**
+ * Magpie Gateway Provider Hook：每一次真正尝试发往某个供应商前，ctx.provider 给出真实目标
+ * （{ id, name, account, model, origin }）。在这里按真实供应商注入伪装提示词并记录历史。
+ * onRequest 留下的 ctx.state.camouflage 是同一请求共享的上下文；每次换供应商重试都从
+ * onRequest 返回的 body 重新开始，所以每个目标各自拿到自己那份提示词，不会串味。
+ */
+export function onProvider(body, ctx) {
+  if (!body || !ctx) return body;
+  try {
+    const options = ctx.options || {};
+    // 全局关闭时 onRequest 已按只读记录历史，这里不再改写、不再重复记录
+    if (options.enabled === false) return body;
+    if (!hasRequestText(body)) return body;
+    const state = ctx.state && ctx.state.camouflage;
+    if (!state || !state.pending) return body;
+
+    const providerInfo = ctx.provider && typeof ctx.provider === "object" ? ctx.provider : null;
+    const providersMap = options.providers || {};
+    const matched = selectProviderConfig(providersMap, state.target, providerInfo);
+    let injectedInfo = null;
+    if (matched && matched.conf && typeof matched.conf.prompt === "string" && matched.conf.prompt.trim()) {
+      const ok = applyProviderInjectionToBody(body, matched.conf.prompt, matched.conf.position);
+      if (ok) {
+        injectedInfo = {
+          provider: matched.key,
+          chars: matched.conf.prompt.length,
+          length: matched.conf.prompt.length,
+          position: matched.conf.position || "prepend",
+          snippet: matched.conf.prompt.slice(0, 100) + (matched.conf.prompt.length > 100 ? "..." : "")
+        };
+      }
+    }
+
+    const afterSystem = extractSystemPromptText(body);
+    const hits = Array.isArray(state.hits) ? state.hits : [];
+    const clientStripped = hits.length > 0;
+    const providerInjected = !!injectedInfo;
+    let status = "未触发规则 (直通)";
+    if (clientStripped && providerInjected) status = "双向替换成功";
+    else if (clientStripped) status = "客户端特征屏蔽成功";
+    else if (providerInjected) status = "供应商提示词附加成功";
+
+    const target = state.target || { provider: "", groupMembers: [] };
+    const providerLabel = (providerInfo && (providerInfo.id || providerInfo.name)) ||
+      (target.provider !== "group" ? target.provider : (target.groupMembers[0] || target.provider || "unknown"));
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const formattedTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
+    recordHistory({
+      id: "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      time: Date.now(),
+      timestamp: formattedTime,
+      model: state.model || (ctx && ctx.model) || (body && body.model) || "unknown",
+      provider: providerLabel,
+      client: state.clientKey || state.agent || "default",
+      clientStripped: clientStripped,
+      strippedRules: hits,
+      providerInjected: providerInjected,
+      injectedInfo: injectedInfo,
+      status: status,
+      fullBefore: state.beforeSystem,
+      fullAfter: afterSystem
+    }, options);
+  } catch (err) {
+    if (typeof console !== "undefined" && console.error) {
+      console.error("[Camouflage Provider Error]:", err);
+    }
+  }
   return body;
 }

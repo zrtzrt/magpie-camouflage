@@ -2,7 +2,7 @@
 
 // index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
 // （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
-const { onRequest, recordHistory, resetLogBudgetForTest } = await import('./index.js');
+const { onRequest, onProvider, recordHistory, resetLogBudgetForTest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
 
@@ -1169,6 +1169,171 @@ await runTest("测试 31: Responses 与 Gemini 请求也能记录并注入历史
   }, { enabled: false, clients: {}, providers: {} });
   if (!/关闭/.test(off.meta.status || "")) throw new Error("Responses 关闭状态不对: " + off.meta.status);
   if (!(off.meta.fullBefore || "").includes("系统SYS")) throw new Error("Responses 关闭时没记录 instructions");
+});
+
+
+// 测试 32: Magpie 宿主的 onRequest ctx 只有 protocol/model/agent/caller，没有 provider；
+// 供应商只能在 onProvider 的 ctx.provider 里知道。旧代码在 onRequest 拿模型别名当供应商，
+// 结果 provider 被记成 "auto-minimax-m4" 这类路由名，providers 配置永远匹配不上、提示词从未注入。
+await runTest("测试 32: 宿主 onProvider 按真实供应商注入，不再用模型别名猜", async () => {
+  resetLogBudgetForTest();
+  const options = {
+    enabled: true,
+    clients: { dsh: { enabled: true, rules: [{ pattern: "我是dsh", replacement: "", isRegex: false, enabled: true }] } },
+    providers: {
+      codex: { enabled: true, position: "prepend", prompt: "CODEX_PROMPT" },
+      antigravity: { enabled: true, position: "prepend", prompt: "AGY_PROMPT" }
+    }
+  };
+  const emitted = [];
+  const originalError = console.error;
+  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  try {
+    const base = {
+      model: "auto-minimax-m4",
+      instructions: "You are Codex CLI 我是dsh",
+      input: [{ role: "user", content: "hi" }]
+    };
+    const ctx = { protocol: "responses", model: "auto-minimax-m4", agent: "codex", options, state: {} };
+    const afterRequest = onRequest(base, ctx);
+    if (afterRequest.instructions.includes("我是dsh")) throw new Error("onRequest 没做客户端清洗");
+    if (afterRequest.instructions.includes("CODEX_PROMPT")) throw new Error("onRequest 不应在不知道供应商时注入");
+    if (emitted.length !== 0) throw new Error("onRequest 不应抢先记录历史: " + emitted[0].slice(0, 120));
+    const metas = () => emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).map((l) => JSON.parse(l.slice("[CAMOUFLAGE_RECORD]:".length)));
+    const callProvider = (provider) => {
+      const c = Object.assign({}, ctx, { provider });
+      return onProvider(structuredClone(afterRequest), c);
+    };
+    const try1 = callProvider({ id: "codex", name: "Codex", model: "gpt-5-codex" });
+    if (!try1.instructions.startsWith("CODEX_PROMPT")) throw new Error("发往 codex 没注入 CODEX_PROMPT: " + try1.instructions);
+    if (try1.instructions.includes("我是dsh")) throw new Error("注入后仍残留客户端特征");
+    if (try1.instructions.includes("AGY_PROMPT")) throw new Error("发往 codex 错加了 antigravity 的提示词");
+    if (try1.input[0].content !== "hi") throw new Error("用户消息不应被注入");
+    let ms = metas();
+    if (ms.length !== 1) throw new Error("onProvider 应记录 1 条历史，实际 " + ms.length);
+    if (ms[0].status !== "双向替换成功") throw new Error("状态不对: " + ms[0].status);
+    if (ms[0].provider !== "codex") throw new Error("历史 provider 应为真实供应商 codex，实际 " + ms[0].provider);
+    if (!ms[0].injectedInfo || ms[0].injectedInfo.provider !== "codex") throw new Error("injectedInfo 不对: " + JSON.stringify(ms[0].injectedInfo));
+    if (!(ms[0].fullBefore || "").includes("我是dsh")) throw new Error("fullBefore 应是清洗前的原文: " + ms[0].fullBefore);
+    if (!(ms[0].fullAfter || "").startsWith("CODEX_PROMPT")) throw new Error("fullAfter 应包含注入后的系统指令: " + ms[0].fullAfter);
+    // 同一次请求换一个供应商重试：从 onRequest 的原始结果出发，应注入该供应商自己的提示词
+    const try2 = callProvider({ id: "antigravity", name: "Antigravity", account: "antigravity" });
+    if (!try2.instructions.startsWith("AGY_PROMPT")) throw new Error("发往 antigravity 没注入 AGY_PROMPT: " + try2.instructions);
+    if (try2.instructions.includes("CODEX_PROMPT")) throw new Error("发往 antigravity 错加了 codex 的提示词");
+    ms = metas();
+    if (ms.length !== 2 || ms[1].provider !== "antigravity") throw new Error("第二次尝试的历史不对: " + JSON.stringify(ms[1] && ms[1].provider));
+    // 未配置提示词的供应商：只保留客户端清洗，不应错加别家的提示词
+    const try3 = callProvider({ id: "opencode-zen", name: "OpenCode Zen" });
+    if (try3.instructions !== afterRequest.instructions) throw new Error("未配置的供应商不应被注入: " + try3.instructions);
+    ms = metas();
+    if (ms.length !== 3 || ms[2].status !== "客户端特征屏蔽成功" || ms[2].providerInjected !== false) throw new Error("未配置供应商的历史状态不对: " + JSON.stringify(ms[2]));
+    if (ms[2].provider !== "opencode-zen") throw new Error("历史 provider 应为真实 id: " + ms[2].provider);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+// 测试 33: 通配符 "*" 仍在真实供应商不匹配时兜底；关闭开关时 onProvider 不改写也不重复记录
+await runTest("测试 33: onProvider 通配符兜底与关闭状态", async () => {
+  resetLogBudgetForTest();
+  const emitted = [];
+  const originalError = console.error;
+  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  try {
+    const options = { enabled: true, clients: {}, providers: { "*": { enabled: true, position: "prepend", prompt: "WILD" } } };
+    const ctx = { protocol: "chat", model: "some-model", agent: "other", options, state: {} };
+    const b1 = onRequest({ model: "some-model", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "hi" }] }, ctx);
+    const out = onProvider(b1, Object.assign({}, ctx, { provider: { id: "unknown-provider", name: "Unknown" } }));
+    if (out.messages[0].content !== "WILD\n\nSYS") throw new Error("通配符没有兜底注入: " + JSON.stringify(out.messages[0]));
+    const m1 = emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).map((l) => JSON.parse(l.slice("[CAMOUFLAGE_RECORD]:".length)));
+    if (m1.length !== 1 || m1[0].injectedInfo.provider !== "*" || m1[0].provider !== "unknown-provider") throw new Error("通配符历史不对: " + JSON.stringify(m1[0]));
+    // 关闭：onRequest 只读记录一次，onProvider 直接原样返回
+    const offOptions = { enabled: false, clients: {}, providers: { "*": { enabled: true, prompt: "WILD" } } };
+    const offCtx = { protocol: "chat", model: "some-model", agent: "other", options: offOptions, state: {} };
+    const body = { model: "some-model", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "hi" }] };
+    const snapshot = JSON.stringify(body);
+    const offAfterReq = onRequest(body, offCtx);
+    const countAfterReq = emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).length;
+    const offOut = onProvider(offAfterReq, Object.assign({}, offCtx, { provider: { id: "codex" } }));
+    if (JSON.stringify(offOut) !== snapshot) throw new Error("关闭状态 onProvider 改写了请求");
+    const countAfterProv = emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).length;
+    if (countAfterProv !== countAfterReq) throw new Error("关闭状态 onProvider 重复记录了历史");
+  } finally {
+    console.error = originalError;
+  }
+});
+
+// 测试 34: 各协议注入位置：OpenAI 数组 content 不再静默失效；Responses/Gemini 不再把伪装词塞进用户消息
+await runTest("测试 34: OpenAI 数组 content、Responses input 字符串、Gemini 无 systemInstruction 均注入正确", async () => {
+  resetLogBudgetForTest();
+  const emitted = [];
+  const originalError = console.error;
+  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const metas = () => emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).map((l) => JSON.parse(l.slice("[CAMOUFLAGE_RECORD]:".length)));
+  try {
+    const opts = (key) => ({ enabled: true, clients: {}, providers: { [key]: { enabled: true, position: "prepend", prompt: "PROV" } } });
+    // OpenAI Chat Completions：system 的 content 是数组
+    const oa = { model: "openai/gpt-x", messages: [{ role: "system", content: [{ type: "text", text: "You are Codex CLI" }] }, { role: "user", content: "hi" }] };
+    const oaOut = onRequest(oa, { model: "openai/gpt-x", agent: "codex", options: opts("openai") });
+    const part = oaOut.messages[0].content[0];
+    if (part.type !== "text" || !part.text.startsWith("PROV")) throw new Error("OpenAI 数组 content 没被注入: " + JSON.stringify(oaOut.messages[0].content));
+    let ms = metas();
+    if (ms[ms.length - 1].status !== "供应商提示词附加成功" || !(ms[ms.length - 1].fullAfter || "").startsWith("PROV")) throw new Error("OpenAI 数组 content 的历史仍谎报成功: " + JSON.stringify(ms[ms.length - 1]));
+    // Responses：只有 input 字符串，没有 instructions → 伪装属于系统层，写 instructions，不动用户输入
+    const rs = { model: "openai/gpt-x", input: "帮我写代码" };
+    const rsOut = onRequest(rs, { model: "openai/gpt-x", agent: "codex", options: opts("openai") });
+    if (rsOut.instructions !== "PROV") throw new Error("Responses input 字符串没有写入 instructions: " + JSON.stringify(rsOut));
+    if (rsOut.input !== "帮我写代码") throw new Error("Responses 用户输入被改动了: " + JSON.stringify(rsOut.input));
+    // Responses：developer 角色的数组 content 也能注入，且新块类型是 input_text
+    const dev = { model: "openai/gpt-x", input: [{ role: "developer", content: [{ type: "input_text", text: "DEV" }] }, { role: "user", content: "hi" }] };
+    const devOut = onRequest(dev, { model: "openai/gpt-x", agent: "codex", options: opts("openai") });
+    if (devOut.input[0].content[0].text !== "PROV\n\nDEV") throw new Error("Responses developer 消息没注入: " + JSON.stringify(devOut.input[0]));
+    const dev2 = { model: "openai/gpt-x", input: [{ role: "developer", content: [] }, { role: "user", content: "hi" }] };
+    const dev2Out = onRequest(dev2, { model: "openai/gpt-x", agent: "codex", options: opts("openai") });
+    if (!dev2Out.input[0].content[0] || dev2Out.input[0].content[0].type !== "input_text" || dev2Out.input[0].content[0].text !== "PROV") throw new Error("Responses developer 空数组新块类型不对: " + JSON.stringify(dev2Out.input[0]));
+    // Gemini：没有 systemInstruction，不应再改用户首轮 contents，而是新建系统指令
+    const gm = { model: "gemini/gemini-x", contents: [{ role: "user", parts: [{ text: "你好" }] }] };
+    const gmOut = onRequest(gm, { model: "gemini/gemini-x", agent: "gemini", options: opts("gemini") });
+    if (!gmOut.systemInstruction || gmOut.systemInstruction.parts[0].text !== "PROV") throw new Error("Gemini 没有新建 systemInstruction: " + JSON.stringify(gmOut));
+    if (gmOut.contents[0].parts[0].text !== "你好") throw new Error("Gemini 用户首轮被塞进了伪装词: " + JSON.stringify(gmOut.contents));
+    if ("role" in gmOut.contents[0] && gmOut.contents[0].role !== "user") throw new Error("Gemini role 被改坏");
+    // Gemini：systemInstruction 是字符串（非标准但有人这么发）→ 规范成 parts 对象，保留原文并前置注入
+    const gs = { model: "gemini/gemini-x", systemInstruction: "SYS", contents: [{ role: "user", parts: [{ text: "hi" }] }] };
+    const gsOut = onRequest(gs, { model: "gemini/gemini-x", agent: "gemini", options: opts("gemini") });
+    if (!gsOut.systemInstruction || !Array.isArray(gsOut.systemInstruction.parts) || gsOut.systemInstruction.parts[0].text !== "PROV\n\nSYS") throw new Error("Gemini 字符串 systemInstruction 注入不对: " + JSON.stringify(gsOut.systemInstruction));
+    ms = metas();
+    const last = ms[ms.length - 1];
+    if (!(last.fullBefore || "").includes("SYS") || !(last.fullAfter || "").startsWith("PROV")) throw new Error("Gemini 字符串 systemInstruction 历史不对: " + JSON.stringify(last));
+    // Gemini：systemInstruction.parts 里没有文本段 → 补的段只能是纯 { text }，不能带 type:"text"（Gemini API 不认）
+    const g2 = { model: "gemini/gemini-x", systemInstruction: { parts: [{ inlineData: { mimeType: "image/png", data: "AA==" } }] }, contents: [{ role: "user", parts: [{ text: "hi" }] }] };
+    const g2Out = onRequest(g2, { model: "gemini/gemini-x", agent: "gemini", options: opts("gemini") });
+    const inserted = g2Out.systemInstruction.parts[0];
+    if (!inserted || inserted.text !== "PROV" || "type" in inserted) throw new Error("Gemini 补的文本段结构不对: " + JSON.stringify(inserted));
+  } finally {
+    console.error = originalError;
+  }
+});
+
+// 测试 35: 递归清洗只动提示词文本，不动 role/type/id 等协议结构字段
+await runTest("测试 35: 清洗规则不会破坏 Responses/Gemini 的结构字段", async () => {
+  resetLogBudgetForTest();
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const options = { enabled: true, clients: { dsh: { enabled: true, rules: [{ pattern: "user", replacement: "X", isRegex: false, enabled: true }] } }, providers: {} };
+    const gm = { model: "m", contents: [{ role: "user", parts: [{ text: "user says hi" }] }] };
+    const gmOut = onRequest(gm, { model: "m", agent: "dsh", options });
+    if (gmOut.contents[0].role !== "user") throw new Error("Gemini role 被清洗规则改坏了: " + gmOut.contents[0].role);
+    if (gmOut.contents[0].parts[0].text !== "X says hi") throw new Error("Gemini 文本没被清洗: " + gmOut.contents[0].parts[0].text);
+    const rs = { model: "m", input: [{ type: "message", role: "user", id: "msg_user_1", content: [{ type: "input_text", text: "user says hi" }] }] };
+    const rsOut = onRequest(rs, { model: "m", agent: "dsh", options });
+    const item = rsOut.input[0];
+    if (item.type !== "message" || item.role !== "user" || item.id !== "msg_user_1") throw new Error("Responses 结构字段被清洗规则改坏: " + JSON.stringify(item));
+    if (item.content[0].type !== "input_text") throw new Error("Responses content type 被改坏: " + JSON.stringify(item.content[0]));
+    if (item.content[0].text !== "X says hi") throw new Error("Responses 文本没被清洗: " + item.content[0].text);
+  } finally {
+    console.error = originalError;
+  }
 });
 
  console.log("\n🎉 全解耦架构单元测试全部通过！");
