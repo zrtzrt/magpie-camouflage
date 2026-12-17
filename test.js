@@ -2,7 +2,7 @@
 
 // index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
 // （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
-const { onRequest, onProvider, recordHistory, resetLogBudgetForTest } = await import('./index.js');
+const { onRequest, onProvider, recordHistory, resetLogBudgetForTest, cleanClientTextForTest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
 
@@ -1337,3 +1337,72 @@ await runTest("测试 35: 清洗规则不会破坏 Responses/Gemini 的结构字
 });
 
  console.log("\n🎉 全解耦架构单元测试全部通过！");
+
+// 测试 36: 规则按数组顺序依次执行，后面的规则能吃到前面替换后的文本（issue #3 顺序）
+await runTest("测试 36: 规则按列表顺序依次执行", async () => {
+  const out = cleanClientTextForTest("alpha beta", [
+    { pattern: "alpha", replacement: "beta", isRegex: false, enabled: true },
+    { pattern: "beta gamma", replacement: "delta", isRegex: false, enabled: true }
+  ]);
+  // 先 alpha→beta 得到 "beta beta"，再 "beta gamma" 无命中，结果保持 "beta beta"
+  if (out.text !== "beta beta") throw new Error("顺序执行结果错误: " + out.text);
+  const out2 = cleanClientTextForTest("alpha beta", [
+    { pattern: "beta gamma", replacement: "delta", isRegex: false, enabled: true },
+    { pattern: "alpha", replacement: "beta", isRegex: false, enabled: true }
+  ]);
+  if (out2.text !== "beta beta") throw new Error("反序执行结果错误: " + out2.text);
+  const ordered = cleanClientTextForTest("A B", [
+    { pattern: "A", replacement: "B", isRegex: false, enabled: true },
+    { pattern: "B", replacement: "C", isRegex: false, enabled: true }
+  ]);
+  if (ordered.text !== "C C") throw new Error("链式替换应为 C C: " + ordered.text);
+});
+
+// 测试 37: 删除命中后多余空白与空行被收敛（issue #3 评论）
+await runTest("测试 37: 删除后行尾空格与多余空行收敛", async () => {
+  const input = "You are model X\nYou are harness\n\n\n\nReal prompt.  tail  ";
+  const out = cleanClientTextForTest(input, [
+    { pattern: "You are model X", replacement: "", isRegex: false, enabled: true },
+    { pattern: "You are harness", replacement: "", isRegex: false, enabled: true }
+  ]);
+  if (/\n{3,}/.test(out.text)) throw new Error("仍有 3+ 连续换行: " + JSON.stringify(out.text));
+  if (/[ \t]+\n/.test(out.text) || / {2,}/.test(out.text)) throw new Error("仍有行尾/多余空格: " + JSON.stringify(out.text));
+  if (!out.text.includes("Real prompt. tail")) throw new Error("正文被误伤: " + JSON.stringify(out.text));
+});
+
+// 测试 38: 大小写开关 —— 文本默认敏感、caseSensitive:false 时忽略大小写；正则默认不敏感、true 时敏感
+await runTest("测试 38: 大小写敏感/不敏感规则", async () => {
+  const ci = cleanClientTextForTest("Hello HELLO hello", [{ pattern: "hello", replacement: "hi", isRegex: false, enabled: true, caseSensitive: false }]);
+  if (ci.text !== "hi hi hi") throw new Error("文本忽略大小写替换失败: " + ci.text);
+  const cs = cleanClientTextForTest("Hello HELLO hello", [{ pattern: "hello", replacement: "hi", isRegex: false, enabled: true }]);
+  if (cs.text !== "Hello HELLO hi") throw new Error("文本默认应区分大小写: " + cs.text);
+  const reCi = cleanClientTextForTest("Hello HELLO", [{ pattern: "hello", replacement: "hi", isRegex: true, enabled: true }]);
+  if (reCi.text !== "hi hi") throw new Error("正则默认应忽略大小写: " + reCi.text);
+  const reCs = cleanClientTextForTest("Hello hello", [{ pattern: "hello", replacement: "hi", isRegex: true, enabled: true, caseSensitive: true }]);
+  if (reCs.text !== "Hello hi") throw new Error("正则区分大小写失败: " + reCs.text);
+  if (!ci.hits[0] || ci.hits[0].pattern !== "hello" || ci.hits[0].caseSensitive !== false) throw new Error("命中对象应带 pattern/caseSensitive: " + JSON.stringify(ci.hits));
+});
+
+// 测试 39: 经 onRequest 的历史 hits 为对象（前端高亮/徽标可解析），fullBefore 保留原文
+await runTest("测试 39: hits 对象结构与 fullBefore 原文保留", async () => {
+  resetLogBudgetForTest();
+  const originalError = console.error;
+  const emitted = [];
+  console.error = (...a) => emitted.push(a.join(" "));
+  try {
+    const options = { enabled: true, clients: { dsh: { enabled: true, rules: [{ pattern: "SECRET", replacement: "", isRegex: false, enabled: true, caseSensitive: false }] } }, providers: {} };
+    const body = { model: "m", system: "Has secret inside", messages: [{ role: "user", content: "hi" }] };
+    onRequest(body, { model: "m", agent: "dsh", options });
+  } finally {
+    console.error = originalError;
+  }
+  const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+  if (!metaLine) throw new Error("没有历史记录输出");
+  const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+  const hits = meta.strippedRules || meta.hits || [];
+  if (!hits.length) throw new Error("没有命中: " + metaLine.slice(0, 300));
+  const first = hits[0];
+  const obj = typeof first === "string" ? JSON.parse(first) : first;
+  if (!obj.pattern || obj.pattern !== "SECRET") throw new Error("高亮所需的 pattern 缺失: " + JSON.stringify(first));
+  if (!(meta.fullBefore || "").includes("secret")) throw new Error("fullBefore 未保留原文: " + metaLine.slice(0, 300));
+});

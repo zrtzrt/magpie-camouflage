@@ -267,6 +267,36 @@ function replaceLiteral(str, search, replacement) {
   return str.split(search).join(replacement);
 }
 
+/** 大小写不敏感的字面替换（按 Unicode 简单折叠逐字符对齐） */
+function replaceLiteralInsensitive(str, search, replacement) {
+  if (!str || !search) return str;
+  const hay = str.toLowerCase();
+  const needle = search.toLowerCase();
+  let out = "";
+  let i = 0;
+  while (i <= str.length - search.length) {
+    const idx = hay.indexOf(needle, i);
+    if (idx === -1) break;
+    out += str.slice(i, idx) + replacement;
+    i = idx + search.length;
+  }
+  return out + str.slice(i);
+}
+
+/**
+ * 删除/替换命中后收敛残留空白：行尾空格、句中多空格、3+ 连续换行折叠为双换行。
+ * 逐行处理，保留代码块缩进（仅去掉行尾空白与行首多余空行）。
+ */
+function collapseLeftoverBlank(text) {
+  return text
+    .split("\n")
+    .map(function (line) {
+      return line.replace(/[ \t]+$/, "").replace(/ {2,}/g, " ");
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 /**
  * 清洗或替换文本中的客户端特征词，并统计命中的规则
  */
@@ -275,27 +305,49 @@ function cleanClientText(text, rules, hitSet) {
     return text;
   }
   let result = text;
+  let changed = false;
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (!rule || !rule.pattern || rule.enabled === false) continue;
     const replacement = rule.replacement !== undefined ? rule.replacement : "";
+    // 大小写：旧配置无此字段 —— 文本规则默认敏感（includes 原行为），正则默认不敏感（gi 原行为）
+    const caseSensitive = rule.caseSensitive !== undefined
+      ? !!rule.caseSensitive
+      : !rule.isRegex;
 
     if (rule.isRegex) {
       try {
-        const re = new RegExp(rule.pattern, "gi");
+        const re = new RegExp(rule.pattern, caseSensitive ? "g" : "gi");
+        re.lastIndex = 0;
         if (re.test(result)) {
-          if (hitSet) hitSet.add(rule.pattern);
+          re.lastIndex = 0;
           result = result.replace(re, replacement);
+          changed = true;
+          if (hitSet) hitSet.add(JSON.stringify({ pattern: rule.pattern, replacement: replacement, isRegex: true, caseSensitive: caseSensitive }));
         }
       } catch (err) {}
     } else {
-      if (result.includes(rule.pattern)) {
-        if (hitSet) hitSet.add(rule.pattern);
-        result = replaceLiteral(result, rule.pattern, replacement);
+      const matched = caseSensitive
+        ? result.includes(rule.pattern)
+        : result.toLowerCase().includes(rule.pattern.toLowerCase());
+      if (matched) {
+        result = caseSensitive
+          ? replaceLiteral(result, rule.pattern, replacement)
+          : replaceLiteralInsensitive(result, rule.pattern, replacement);
+        changed = true;
+        if (hitSet) hitSet.add(JSON.stringify({ pattern: rule.pattern, replacement: replacement, isRegex: false, caseSensitive: caseSensitive }));
       }
     }
   }
+  if (changed) result = collapseLeftoverBlank(result);
   return result;
+}
+
+/** 仅供测试：稳定导出内部清洗逻辑 */
+export function cleanClientTextForTest(text, rules) {
+  const hitSet = new Set();
+  const out = cleanClientText(text, rules, hitSet);
+  return { text: out, hits: Array.from(hitSet).map(function (s) { try { return JSON.parse(s); } catch (e) { return { pattern: s }; } }) };
 }
 
 /** 从 Anthropic / OpenAI / Responses / Gemini 的不同 content 结构中取出纯文本 */

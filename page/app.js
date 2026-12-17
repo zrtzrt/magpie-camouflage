@@ -656,7 +656,9 @@
       item.strippedRules.forEach(rule => {
         let text = "";
         if (typeof rule === "string") {
-          text = rule;
+          // 新后端 hits 为对象 JSON 字符串；旧记录为纯 pattern 字符串
+          try { const parsed = JSON.parse(rule); text = (parsed && typeof parsed === "object" && parsed.pattern) ? parsed.pattern : rule; }
+          catch (e) { text = rule; }
         } else if (rule && typeof rule === "object") {
           text = rule.pattern || rule.name || rule.text || "";
         }
@@ -690,13 +692,75 @@
     $("historyModal").hidden = false;
   }
 
+  function normalizeHitRules(raw) {
+    const out = [];
+    const list = Array.isArray(raw) ? raw : [];
+    list.forEach(function (h) {
+      let obj = h;
+      if (typeof h === "string") { try { obj = JSON.parse(h); } catch (e) { obj = { pattern: h }; } }
+      if (!obj || typeof obj !== "object" || !obj.pattern) return;
+      out.push({
+        pattern: String(obj.pattern),
+        replacement: obj.replacement !== undefined ? String(obj.replacement) : "",
+        isRegex: !!obj.isRegex,
+        caseSensitive: obj.caseSensitive !== undefined ? !!obj.caseSensitive : !obj.isRegex
+      });
+    });
+    return out;
+  }
+
+  function highlightHitsHtml(text, hits) {
+    if (!text) return "";
+    const literals = hits.filter(function (h) { return !h.isRegex && h.pattern; });
+    if (literals.length === 0) return escapeHtml(text);
+    const lowerText = text.toLowerCase();
+    const spans = [];
+    literals.forEach(function (h) {
+      const needle = h.caseSensitive ? h.pattern : h.pattern.toLowerCase();
+      const hay = h.caseSensitive ? text : lowerText;
+      let pos = 0;
+      while (pos <= text.length - h.pattern.length) {
+        const idx = hay.indexOf(needle, pos);
+        if (idx === -1) break;
+        spans.push([idx, idx + h.pattern.length]);
+        pos = idx + h.pattern.length;
+      }
+    });
+    if (spans.length === 0) return escapeHtml(text);
+    spans.sort(function (a, b) { return a[0] - b[0]; });
+    const merged = [];
+    spans.forEach(function (s) {
+      const last = merged[merged.length - 1];
+      if (last && s[0] <= last[1]) last[1] = Math.max(last[1], s[1]);
+      else merged.push([s[0], s[1]]);
+    });
+    let html = "";
+    let cursor = 0;
+    merged.forEach(function (s) {
+      html += escapeHtml(text.slice(cursor, s[0]));
+      html += '<mark class="hit-mark">' + escapeHtml(text.slice(s[0], s[1])) + "</mark>";
+      cursor = s[1];
+    });
+    html += escapeHtml(text.slice(cursor));
+    return html;
+  }
+
   function updateHistoryPromptView() {
     if (!activeHistoryRecord) return;
     const view = $("hist-prompt-view");
     const isAfter = historyPromptMode === "after";
     const content = isAfter ? activeHistoryRecord.fullAfter : activeHistoryRecord.fullBefore;
+    const hint = $("hist-hit-hint");
 
-    view.textContent = content || "(此请求未包含 System Prompt 指令)";
+    if (!isAfter && content) {
+      const hits = normalizeHitRules(activeHistoryRecord.strippedRules || activeHistoryRecord.hits);
+      const hasLiteral = hits.some(function (h) { return !h.isRegex; });
+      view.innerHTML = highlightHitsHtml(content, hits);
+      if (hint) hint.hidden = !hasLiteral;
+    } else {
+      view.textContent = content || "(此请求未包含 System Prompt 指令)";
+      if (hint) hint.hidden = true;
+    }
     $("btn-show-after-prompt").classList.toggle("active", isAfter);
     $("btn-show-before-prompt").classList.toggle("active", !isAfter);
   }
@@ -989,13 +1053,20 @@
     tbody.innerHTML = "";
 
     if (clientTempRules.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--muted); padding: 16px;">暂未添加任何过滤规则，点击右上角「+ 添加规则」</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--muted); padding: 16px;">暂未添加任何过滤规则，点击右上角「+ 添加规则」</td></tr>`;
       return;
     }
 
     clientTempRules.forEach((rule, idx) => {
       const tr = document.createElement("tr");
+      tr.draggable = true;
+      tr.dataset.ruleIndex = String(idx);
+      const caseChecked = rule.caseSensitive !== undefined ? !!rule.caseSensitive : !rule.isRegex;
       tr.innerHTML = `
+        <td style="text-align: center; white-space: nowrap;">
+          <span class="rule-drag-handle" title="拖动调整过滤顺序（排在前面的先执行）" aria-label="拖动排序">⠿</span>
+          <span class="muted" style="font-size:11px;">${idx + 1}</span>
+        </td>
         <td class="rule-input-cell">
           <input type="text" class="rule-pattern" value="${escapeHtml(rule.pattern || "")}" placeholder="要抹除的文本或正则表达式">
         </td>
@@ -1005,7 +1076,12 @@
         <td style="text-align: center;">
           <input type="checkbox" class="rule-regex" ${rule.isRegex ? "checked" : ""}>
         </td>
+        <td class="rule-case-cell" style="text-align: center;">
+          <label title="勾选=区分大小写（Ab≠ab）；不勾选=忽略大小写"><input type="checkbox" class="rule-case" ${caseChecked ? "checked" : ""}> Aa</label>
+        </td>
         <td style="text-align: center;">
+          <button type="button" class="text rule-seq-btn" data-up-idx="${idx}" ${idx === 0 ? "disabled" : ""} title="上移">▲</button>
+          <button type="button" class="text rule-seq-btn" data-down-idx="${idx}" ${idx === clientTempRules.length - 1 ? "disabled" : ""} title="下移">▼</button>
           <button type="button" class="text danger" data-del-idx="${idx}" style="padding: 2px 6px;">✕</button>
         </td>
       `;
@@ -1018,9 +1094,62 @@
       });
       tr.querySelector(".rule-regex").addEventListener("change", (e) => {
         rule.isRegex = e.target.checked;
+        rule.caseSensitive = e.target.checked ? rule.caseSensitive !== undefined ? !!rule.caseSensitive : true : rule.caseSensitive !== undefined ? !!rule.caseSensitive : false;
+        renderClientModalRules();
+      });
+      tr.querySelector(".rule-case").addEventListener("change", (e) => {
+        rule.caseSensitive = e.target.checked;
       });
       tr.querySelector("[data-del-idx]").addEventListener("click", () => {
         clientTempRules.splice(idx, 1);
+        renderClientModalRules();
+      });
+      tr.querySelector("[data-up-idx]")?.addEventListener("click", () => {
+        if (idx <= 0) return;
+        const tmp = clientTempRules[idx - 1];
+        clientTempRules[idx - 1] = clientTempRules[idx];
+        clientTempRules[idx] = tmp;
+        renderClientModalRules();
+      });
+      tr.querySelector("[data-down-idx]")?.addEventListener("click", () => {
+        if (idx >= clientTempRules.length - 1) return;
+        const tmp = clientTempRules[idx + 1];
+        clientTempRules[idx + 1] = clientTempRules[idx];
+        clientTempRules[idx] = tmp;
+        renderClientModalRules();
+      });
+      tr.addEventListener("dragstart", (e) => {
+        window.__camoDragRuleIndex = idx;
+        tr.classList.add("dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          try { e.dataTransfer.setData("text/plain", String(idx)); } catch (err) {}
+        }
+      });
+      tr.addEventListener("dragend", () => {
+        tr.classList.remove("dragging");
+        tbody.querySelectorAll("tr").forEach((row) => row.classList.remove("drag-over-top", "drag-over-bottom"));
+        window.__camoDragRuleIndex = null;
+      });
+      tr.addEventListener("dragover", (e) => {
+        if (window.__camoDragRuleIndex === null || window.__camoDragRuleIndex === undefined) return;
+        e.preventDefault();
+        const rect = tr.getBoundingClientRect();
+        const after = (e.clientY - rect.top) > rect.height / 2;
+        tbody.querySelectorAll("tr").forEach((row) => row.classList.remove("drag-over-top", "drag-over-bottom"));
+        tr.classList.add(after ? "drag-over-bottom" : "drag-over-top");
+        tr.dataset.dropAfter = after ? "1" : "";
+      });
+      tr.addEventListener("drop", (e) => {
+        e.preventDefault();
+        const from = window.__camoDragRuleIndex;
+        if (from === null || from === undefined || from === idx) return;
+        let to = idx + (tr.dataset.dropAfter === "1" ? 1 : 0);
+        const moved = clientTempRules.splice(from, 1)[0];
+        if (from < to) to -= 1;
+        to = Math.max(0, Math.min(to, clientTempRules.length));
+        clientTempRules.splice(to, 0, moved);
+        window.__camoDragRuleIndex = null;
         renderClientModalRules();
       });
 

@@ -272,10 +272,12 @@
             <table class="client-rules-table">
               <thead>
                 <tr>
-                  <th style="width: 50%;">需要抹除/替换的内容 (Pattern)</th>
-                  <th style="width: 30%;">替换为 (默认留空即删除)</th>
-                  <th style="width: 10%;">正则</th>
-                  <th style="width: 10%; text-align: center;">操作</th>
+                  <th style="width: 44px; text-align: center;" title="过滤顺序：按列表顺序依次执行，可拖拽手柄或点上下箭头调整">顺序</th>
+                  <th style="width: 38%;">需要抹除/替换的内容 (Pattern)</th>
+                  <th style="width: 27%;">替换为 (默认留空即删除)</th>
+                  <th style="width: 54px; text-align: center;" title="按正则表达式匹配">正则</th>
+                  <th style="width: 64px; text-align: center;" title="勾选后区分大小写；不勾选则忽略大小写。旧规则默认：文本敏感、正则不敏感">大小写</th>
+                  <th style="width: 92px; text-align: center;">操作</th>
                 </tr>
               </thead>
               <tbody id="client-modal-rules-body">
@@ -356,6 +358,7 @@
               <button type="button" class="text" id="btn-show-before-prompt">替换前 (客户端原始)</button>
             </div>
           </div>
+          <div class="muted hist-hit-hint" id="hist-hit-hint" hidden>红色标记为命中的待抹除片段（仅文本规则，区分大小写与规则设置一致）</div>
           <div class="diff-content" id="hist-prompt-view"></div>
         </div>
       </div>
