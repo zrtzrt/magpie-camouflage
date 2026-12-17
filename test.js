@@ -1406,3 +1406,24 @@ await runTest("测试 39: hits 对象结构与 fullBefore 原文保留", async (
   if (!obj.pattern || obj.pattern !== "SECRET") throw new Error("高亮所需的 pattern 缺失: " + JSON.stringify(first));
   if (!(meta.fullBefore || "").includes("secret")) throw new Error("fullBefore 未保留原文: " + metaLine.slice(0, 300));
 });
+
+// 测试 40: 命中行位于开头/结尾时修剪残留空行，中间多余空行折叠，代码块缩进保留（issue #3 追评）
+await runTest("测试 40: 首尾残留空行修剪与缩进保留", async () => {
+  const input = "You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent powered by the auto/deepseek-v4.1-flash model.\n\n\nTokens prefixed with @ are paths.\n\n    function demo() {\n        return 1;\n    }\n";
+  const rules = [
+    { pattern: "You are an AI agent powered by DeepSeek Harness.", replacement: "", isRegex: false, enabled: true },
+    { pattern: "You are a coding agent powered by the auto/deepseek-v4.1-flash model.", replacement: "", isRegex: false, enabled: true }
+  ];
+  const out = cleanClientTextForTest(input, rules);
+  const expected = "Tokens prefixed with @ are paths.\n\n    function demo() {\n        return 1;\n    }";
+  if (out.text !== expected) throw new Error("首尾空行或缩进处理错误: " + JSON.stringify(out.text));
+  const only = cleanClientTextForTest("DEL\n", [{ pattern: "DEL", replacement: "", isRegex: false, enabled: true }]);
+  if (only.text !== "") throw new Error("整段删除后应无残留换行: " + JSON.stringify(only.text));
+  const mid = cleanClientTextForTest("A\n\nDEL1\n\n\nDEL2\n\n\n\nB\n", [
+    { pattern: "DEL1", replacement: "", isRegex: true, enabled: true },
+    { pattern: "DEL2", replacement: "", isRegex: true, enabled: true }
+  ]);
+  if (mid.text !== "A\n\nB") throw new Error("中间删除后应折叠为单个空行: " + JSON.stringify(mid.text));
+  const inline = cleanClientTextForTest("由 DeepSeek Harness 提供  ", [{ pattern: "DeepSeek Harness", replacement: "", isRegex: false, enabled: true }]);
+  if (inline.text !== "由 提供") throw new Error("句中删除后多空格未收敛: " + JSON.stringify(inline.text));
+});

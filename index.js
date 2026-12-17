@@ -284,17 +284,26 @@ function replaceLiteralInsensitive(str, search, replacement) {
 }
 
 /**
- * 删除/替换命中后收敛残留空白：行尾空格、句中多空格、3+ 连续换行折叠为双换行。
- * 逐行处理，保留代码块缩进（仅去掉行尾空白与行首多余空行）。
+ * 删除/替换命中后收敛残留空白：行尾空格、句中多余空格、3+ 连续换行折叠为双换行，
+ * 并修剪首尾残留空行（命中行位于提示词开头/结尾时不会留下空行缺口）。
+ * 逐行处理，保留行首缩进（代码块/列表），空白行统一变为空行。
  */
 function collapseLeftoverBlank(text) {
   return text
+    .replace(/\r\n?/g, "\n")
     .split("\n")
     .map(function (line) {
-      return line.replace(/[ \t]+$/, "").replace(/ {2,}/g, " ");
+      const indent = line.match(/^[ \t]*/)[0];
+      const body = line
+        .slice(indent.length)
+        .replace(/[ \t]+$/, "")
+        .replace(/ {2,}/g, " ");
+      return body ? indent + body : "";
     })
     .join("\n")
-    .replace(/\n{3,}/g, "\n\n");
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+/, "")
+    .replace(/\n+$/, "");
 }
 
 /**
