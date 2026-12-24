@@ -1427,3 +1427,39 @@ await runTest("测试 40: 首尾残留空行修剪与缩进保留", async () => 
   const inline = cleanClientTextForTest("由 DeepSeek Harness 提供  ", [{ pattern: "DeepSeek Harness", replacement: "", isRegex: false, enabled: true }]);
   if (inline.text !== "由 提供") throw new Error("句中删除后多空格未收敛: " + JSON.stringify(inline.text));
 });
+
+// 测试 41: logBodies=false 时不发正文分片，元信息声明 0 片（daemon 不会等分片）
+await runTest("测试 41: logBodies=false 只落元信息不落正文", async () => {
+  resetLogBudgetForTest();
+  const originalError = console.error;
+  const emitted = [];
+  console.error = (...a) => emitted.push(a.join(" "));
+  try {
+    const longBody = "SYSTEM " + "很长的系统提示词".repeat(4000); // 远超单行 1900 字节
+    const options = { enabled: true, logBodies: false, clients: {}, providers: {} };
+    recordHistory({
+      id: "req-test-41",
+      time: 1766000000000,
+      model: "m",
+      provider: "p",
+      client: "c",
+      status: "ok",
+      fullBefore: longBody,
+      fullAfter: longBody
+    }, options);
+  } finally {
+    console.error = originalError;
+  }
+  const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
+  if (!metaLine) throw new Error("没有历史记录输出");
+  const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
+  if (!meta.bodiesOmitted) throw new Error("缺少 bodiesOmitted 标记");
+  const parts = meta.bodyParts || {};
+  if (Number(parts.before) !== 0 || Number(parts.after) !== 0) {
+    throw new Error("logBodies=false 仍声明了分片: " + JSON.stringify(parts));
+  }
+  if (meta.fullBefore || meta.fullAfter) throw new Error("logBodies=false 仍带正文: " + metaLine.slice(0, 200));
+  if (emitted.some((l) => l.startsWith("[CAMOUFLAGE_BODY]:"))) throw new Error("logBodies=false 仍发了正文分片");
+  if (emitted.length !== 1) throw new Error("logBodies=false 应只发 1 行，实际 " + emitted.length);
+  if (meta.id !== "req-test-41" || meta.model !== "m") throw new Error("元信息丢失关键字段");
+});

@@ -254,6 +254,16 @@ export function recordHistory(entry, options) {
     if (before.clipped || after.clipped) meta.bodiesTruncated = true;
     if (!meta.id) meta.id = "req-" + (meta.time || Date.now());
 
+    // logBodies=false：只落元信息，不落正文分片（也不声明分片数，daemon 不会等分片）。
+    // 正文本身会随请求全文进入 Magpie 日志，是这些分片之外最大的一份写盘量；
+    // 关掉后历史仍按 id/时间/模型/供应商/命中规则入库，只是不再带 fullBefore/fullAfter。
+    if (options && options.logBodies === false) {
+      meta.bodyParts = { before: 0, after: 0 };
+      meta.bodiesOmitted = true;
+      emitRecord(meta, "", "");
+      return;
+    }
+
     emitRecord(meta, before.text, after.text);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {
