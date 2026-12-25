@@ -237,6 +237,16 @@ function emitRecord(meta, before, after) {
 }
 
 /**
+ * 只发一条元信息行（logBodies=false）：即使元信息本身超长需要瘦身，也绝不进入
+ * emitRecord 的多行分支，避免产生任何 [CAMOUFLAGE_BODY] 空分片。
+ */
+function emitMetaOnly(meta) {
+  const line = buildMetaLine(meta);
+  if (!line) return false;
+  return emitLine(line);
+}
+
+/**
  * 记录一次网关替换调用历史
  */
 export function recordHistory(entry, options) {
@@ -248,22 +258,23 @@ export function recordHistory(entry, options) {
 
     if (typeof console === "undefined" || !console.error) return;
 
-    const before = clipBody(entry.fullBefore);
-    const after = clipBody(entry.fullAfter);
     const meta = Object.assign({}, entry, { fullBefore: "", fullAfter: "" });
-    if (before.clipped || after.clipped) meta.bodiesTruncated = true;
     if (!meta.id) meta.id = "req-" + (meta.time || Date.now());
 
     // logBodies=false：只落元信息，不落正文分片（也不声明分片数，daemon 不会等分片）。
     // 正文本身会随请求全文进入 Magpie 日志，是这些分片之外最大的一份写盘量；
     // 关掉后历史仍按 id/时间/模型/供应商/命中规则入库，只是不再带 fullBefore/fullAfter。
     if (options && options.logBodies === false) {
+      delete meta.bodiesTruncated;
       meta.bodyParts = { before: 0, after: 0 };
       meta.bodiesOmitted = true;
-      emitRecord(meta, "", "");
+      emitMetaOnly(meta);
       return;
     }
 
+    const before = clipBody(entry.fullBefore);
+    const after = clipBody(entry.fullAfter);
+    if (before.clipped || after.clipped) meta.bodiesTruncated = true;
     emitRecord(meta, before.text, after.text);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {

@@ -43,7 +43,8 @@ Automatically appends required camouflage prompts when routing to configured pro
   * Highlight any text slice with your mouse to instantly create filtering rules.
 * **Real-time Interception History**:
   * Inspect side-by-side Before/After diffs of modified system prompts;
-  * View true upstream provider routes and rule hit statistics.
+  * View true upstream provider routes and rule hit statistics;
+  * Set plugin option `logBodies: false` to disable body retention: only a metadata `[CAMOUFLAGE_RECORD]` line is written (`bodiesOmitted: true`, `bodyParts` 0/0), with no `[CAMOUFLAGE_BODY]` chunks; time, model, provider, status and matched rules are still recorded.
 
 ---
 

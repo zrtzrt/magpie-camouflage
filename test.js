@@ -1460,6 +1460,110 @@ await runTest("测试 41: logBodies=false 只落元信息不落正文", async ()
   }
   if (meta.fullBefore || meta.fullAfter) throw new Error("logBodies=false 仍带正文: " + metaLine.slice(0, 200));
   if (emitted.some((l) => l.startsWith("[CAMOUFLAGE_BODY]:"))) throw new Error("logBodies=false 仍发了正文分片");
-  if (emitted.length !== 1) throw new Error("logBodies=false 应只发 1 行，实际 " + emitted.length);
-  if (meta.id !== "req-test-41" || meta.model !== "m") throw new Error("元信息丢失关键字段");
+if (emitted.length !== 1) throw new Error("logBodies=false 应只发 1 行，实际 " + emitted.length);
+if (meta.id !== "req-test-41" || meta.model !== "m") throw new Error("元信息丢失关键字段");
+});
+
+// 测试 42: 元信息本身超长（strippedRules 很多）时也不能回落到多行分片分支
+await runTest("测试 42: logBodies=false 元信息超长时仍不发任何正文分片", async () => {
+  resetLogBudgetForTest();
+  const originalError = console.error;
+  const emitted = [];
+  console.error = (...a) => emitted.push(a.join(" "));
+  try {
+    const manyRules = Array.from({ length: 80 }, (_, i) => ({
+      pattern: "client-fingerprint-rule-" + i + "-" + "x".repeat(24),
+      replacement: "",
+      isRegex: false,
+      caseSensitive: false
+    }));
+    const hugeBody = "SECRET-BODY-" + "B".repeat(210000); // 超过单侧正文存档上限
+    recordHistory({
+      id: "req-test-42",
+      time: 1766000000001,
+      model: "m",
+      provider: "p",
+      client: "c",
+      status: "ok",
+      strippedRules: manyRules,
+      fullBefore: hugeBody,
+      fullAfter: hugeBody + "-AFTER"
+    }, { enabled: true, logBodies: false });
+  } finally {
+    console.error = originalError;
+  }
+  if (emitted.length !== 1) throw new Error("超长元信息应只发 1 行，实际 " + emitted.length + " 行: " + emitted.map((l) => l.slice(0, 40)).join(" | "));
+  if (emitted.some((l) => l.includes("[CAMOUFLAGE_BODY]:"))) throw new Error("元信息超长时仍发了正文分片");
+  if (emitted.some((l) => l.includes("SECRET-BODY-"))) throw new Error("logBodies=false 仍把正文写进日志");
+  if (Buffer.byteLength(emitted[0], "utf8") > 2000) throw new Error("单行超过 Magpie 2000 字节截断线");
+  if (!emitted[0].startsWith("[CAMOUFLAGE_RECORD]:")) throw new Error("输出不是元信息行");
+  const meta = JSON.parse(emitted[0].slice("[CAMOUFLAGE_RECORD]:".length));
+  if (!meta.bodiesOmitted) throw new Error("缺少 bodiesOmitted 标记");
+  if (meta.bodyParts?.before !== 0 || meta.bodyParts?.after !== 0) throw new Error("零分片计数不对: " + JSON.stringify(meta.bodyParts));
+  if (meta.bodiesTruncated) throw new Error("正文已整体省略时不应声称 bodiesTruncated");
+  if (meta.fullBefore || meta.fullAfter) throw new Error("不应携带正文");
+  if (!meta.metaTrimmed || (meta.strippedRules && meta.strippedRules.length)) throw new Error("超长元信息未按既有规则瘦身");
+});
+
+// 测试 43: daemon 对零分片元信息立即入库，正文留空且不泄漏 bodyParts/bodySame 等协议字段
+await runTest("测试 43: logBodies=false 记录由 daemon 立即入库且不保留分片字段", async () => {
+  const { tmp, home, pkg, path } = await createSandbox("camouflage-logbodies-");
+  try {
+    resetLogBudgetForTest();
+    const originalError = console.error;
+    const emitted = [];
+    console.error = (...a) => emitted.push(a.join(" "));
+    try {
+      recordHistory({
+        id: "req-test-43",
+        time: 1796009000000,
+        timestamp: "2026-12-01 16:00:00",
+        model: "deepseek/deepseek-chat",
+        provider: "deepseek",
+        client: "dsh",
+        status: "双向替换成功",
+        strippedRules: [{ pattern: "我是dsh", replacement: "", isRegex: false }],
+        fullBefore: "BEFORE-SECRET-" + "前".repeat(3000),
+        fullAfter: "AFTER-SECRET-" + "后".repeat(3000)
+      }, { enabled: true, logBodies: false, clients: {}, providers: {} });
+    } finally {
+      console.error = originalError;
+    }
+    if (emitted.length !== 1 || emitted.some((l) => l.includes("[CAMOUFLAGE_BODY]:"))) {
+      throw new Error("应只有一条元信息行，实际: " + emitted.length);
+    }
+    const logDir = path.join(home, "Library/Logs/magpie");
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logDir, "app.log"),
+      "2026/12/01 16:00:00 middleware /x [error]: " + emitted[0] + "\n"
+    );
+
+    const env = baseEnv(home, { MAGPIE_BIN: path.join(tmp, "missing-magpie") });
+    await runSyncInfo(pkg, env);
+    const entries = readHistoryEntries(pkg, path);
+    const entry = entries.find((e) => e.id === "req-test-43");
+    if (!entry) throw new Error("零分片记录未立即入库，得到: " + JSON.stringify(entries.map((e) => e.id)));
+    if (entry.fullBefore !== "" || entry.fullAfter !== "") throw new Error("logBodies=false 入库仍带正文");
+    if (entry.bodiesOmitted !== true) throw new Error("入库条目丢失 bodiesOmitted 标记");
+    if ("bodyParts" in entry || "bodySame" in entry) throw new Error("入库条目不应保留分片协议字段: " + JSON.stringify(entry));
+    if (entry.bodiesTruncated) throw new Error("入库条目不应标记 bodiesTruncated");
+    if (entry.model !== "deepseek/deepseek-chat" || entry.provider !== "deepseek" || entry.status !== "双向替换成功") {
+      throw new Error("元信息未完整入库: " + JSON.stringify(entry));
+    }
+    if (!Array.isArray(entry.strippedRules) || entry.strippedRules.length !== 1) throw new Error("命中规则元信息丢失");
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+// 测试 44: 页面保存配置时不能把 logBodies/historyClearedAt 等已有选项丢掉
+await runTest("测试 44: 历史页保留 logBodies 等非页面管理选项", async () => {
+  const appSrc = fs.readFileSync(new URL("./page/app.js", import.meta.url), "utf8");
+  if (!appSrc.includes("...savedOpts")) throw new Error("页面读取配置时未保留 savedOpts 的未知/扩展字段，保存会抹掉 logBodies");
+  if (!/logBodies:\s*savedOpts\.logBodies\s*!==\s*false/.test(appSrc)) throw new Error("页面未保留 logBodies=false");
+  const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  if (!pkg.magpie || !pkg.magpie.options || pkg.magpie.options.logBodies !== true) {
+    throw new Error("package.json 未声明 logBodies 默认选项");
+  }
 });

@@ -6,6 +6,7 @@
   // 1. 状态管理
   let options = {
     enabled: true,
+    logBodies: true,
     providers: {},
     clients: {}
   };
@@ -189,7 +190,9 @@
           const savedOpts = await magpie.options.get();
           if (savedOpts && typeof savedOpts === "object") {
             options = {
+              ...savedOpts,
               enabled: savedOpts.enabled !== false,
+              logBodies: savedOpts.logBodies !== false,
               providers: savedOpts.providers || {},
               clients: savedOpts.clients || {}
             };

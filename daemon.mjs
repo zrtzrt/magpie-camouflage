@@ -885,6 +885,11 @@ function applyRecord(item, list) {
   if (!item || typeof item !== "object") return false;
   if (!item.id) item.id = "log-" + (item.time || Date.now());
 
+  // bodyParts / bodySame 只是分片传输协议字段，不属于历史数据；
+  // logBodies=false 的零分片记录直接入库时也不能把它们漏进 history.json。
+  delete item.bodyParts;
+  delete item.bodySame;
+
   // 规范化 strippedRules 为纯字符串数组
   if (Array.isArray(item.strippedRules)) {
     item.strippedRules = item.strippedRules
@@ -931,8 +936,6 @@ function applyRecord(item, list) {
     };
     // 旧版 daemon 会把分片元信息一起入库，升级后重写同一条时顺手清掉。
     delete list[existingIdx].routingGroup;
-    delete list[existingIdx].bodyParts;
-    delete list[existingIdx].bodySame;
   } else {
     list.unshift(item);
   }
