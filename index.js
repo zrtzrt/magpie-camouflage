@@ -51,11 +51,33 @@ function budgetRemaining() {
   return LINES_PER_MINUTE - budgetUsed;
 }
 
-/** 占一行额度再输出；额度用尽返回 false，绝不超发 */
-function emitLine(line) {
+/**
+ * 占一行额度再输出；额度用尽返回 false，绝不超发。
+ *
+ * level 默认 "info"：正常的替换历史是**流水记录**，不是错误。
+ * Magpie 的中间件 console 映射（internal/middleware/middleware.go）：
+ *   console.log / console.info -> say("info")
+ *   console.warn               -> say("warn")
+ *   console.error              -> say("error")
+ * 而 say() 最终打成 `middleware <name> [<level>]: <msg>`。
+ * 之前所有历史记录都走 console.error，于是每个请求都会在 app.log 里留下一条
+ * `middleware magpie-camouflage [error]: [CAMOUFLAGE_RECORD]:...`，
+ * 把正常流水伪装成错误：真出错时在错误日志里根本分不出来（issue #5）。
+ * 所以默认走 info，只有真正的异常才用 error。
+ */
+function emitLine(line, level) {
   if (budgetRemaining() <= 0) return false;
   budgetUsed++;
-  console.error(line);
+  const lv = level || "info";
+  if (lv === "error") {
+    if (typeof console !== "undefined" && console.error) console.error(line);
+  } else if (typeof console !== "undefined" && console.info) {
+    console.info(line);
+  } else if (typeof console !== "undefined" && console.log) {
+    console.log(line);
+  } else if (typeof console !== "undefined" && console.error) {
+    console.error(line);
+  }
   return true;
 }
 
@@ -256,7 +278,7 @@ export function recordHistory(entry, options) {
       return;
     }
 
-    if (typeof console === "undefined" || !console.error) return;
+    if (typeof console === "undefined" || !(console.info || console.log || console.error)) return;
 
     const meta = Object.assign({}, entry, { fullBefore: "", fullAfter: "" });
     if (!meta.id) meta.id = "req-" + (meta.time || Date.now());
@@ -278,7 +300,7 @@ export function recordHistory(entry, options) {
     emitRecord(meta, before.text, after.text);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {
-      emitLine("[Camouflage History Error]: " + (err?.message || String(err)));
+      emitLine("[Camouflage History Error]: " + (err?.message || String(err)), "error");
     }
   }
 }
@@ -826,7 +848,7 @@ function recordDisabledHistory(body, ctx, options) {
     }, options);
   } catch (err) {
     if (typeof console !== "undefined" && console.error) {
-      emitLine("[Camouflage Disabled-Record Error]: " + (err?.message || String(err)));
+      emitLine("[Camouflage Disabled-Record Error]: " + (err?.message || String(err)), "error");
     }
   }
 }

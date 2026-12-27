@@ -2,6 +2,30 @@
 
 // index.js 是 magpie 中间件：它和它导入的文件里不得出现任何裸模块导入
 // （node: 内置也不行，magpie 的 jsmod 只允许相对导入插件目录内的文件），见测试 10。
+
+// 正常的历史记录现在走 console.info（info 级别），真正的异常仍走 console.error。
+// 统一用 captureConsole 收集：collector(line, level) 收到每一行和它的级别，
+// restore() 把 console 还原。
+function captureConsole(collector) {
+  const orig = { error: console.error, info: console.info, log: console.log };
+  const levels = [];
+  const push = (level) => (...args) => {
+    const line = args.map((a) => (typeof a === "string" ? a : String(a))).join(" ");
+    levels.push(level);
+    collector(line, level);
+  };
+  console.error = push("error");
+  console.info = push("info");
+  console.log = push("log");
+  return {
+    levels: levels,
+    restore() {
+      console.error = orig.error;
+      console.info = orig.info;
+      console.log = orig.log;
+    }
+  };
+}
 const { onRequest, onProvider, recordHistory, resetLogBudgetForTest, cleanClientTextForTest } = await import('./index.js');
 import fs from 'node:fs';
 import { maskUser, findSensitive } from './lib/redact.mjs';
@@ -718,8 +742,7 @@ await runTest("测试 22: 超长正文按分片输出且每行都在字节截断
   const before = "前".repeat(500);
   const after = "x".repeat(2000);
   const lines = [];
-  const originalError = console.error;
-  console.error = (...args) => { lines.push(args.map((a) => String(a)).join(" ")); };
+  const cap = captureConsole((line) => { lines.push(line); });
   try {
     recordHistory({
       id: "req-long-1",
@@ -737,7 +760,7 @@ await runTest("测试 22: 超长正文按分片输出且每行都在字节截断
       fullAfter: after
     });
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
 
   if (lines.length < 3) throw new Error("长正文没有被拆分，实际输出 " + lines.length + " 行");
@@ -848,12 +871,11 @@ await runTest("测试 25: 超长正文分片有行数与行长上限，截断后
   resetLogBudgetForTest();
   const emitLines = (entry) => {
     const out = [];
-    const originalError = console.error;
-    console.error = (...args) => { out.push(args.join(" ")); };
+    const cap = captureConsole((line) => { out.push(line); });
     try {
       recordHistory(entry);
     } finally {
-      console.error = originalError;
+      cap.restore();
     }
     return out;
   };
@@ -1020,8 +1042,7 @@ await runTest("测试 28: host 发现锁内版本过期会替换旧 daemon", asy
 await runTest("测试 29: 一分钟内超量请求不会发出凑不齐的半成品记录", async () => {
   resetLogBudgetForTest();
   const emitted = [];
-  const originalError = console.error;
-  console.error = (...args) => { emitted.push(args.map(String).join(" ")); };
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     for (let i = 0; i < 12; i++) {
       recordHistory({
@@ -1037,7 +1058,7 @@ await runTest("测试 29: 一分钟内超量请求不会发出凑不齐的半成
       });
     }
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
   if (emitted.length === 0) throw new Error("一行都没输出");
   if (emitted.length > 60) throw new Error("一分钟内输出了 " + emitted.length + " 行，超过 Magpie 的 60 行上限");
@@ -1070,8 +1091,7 @@ await runTest("测试 29: 一分钟内超量请求不会发出凑不齐的半成
 await runTest("测试 30: 全局伪装关闭时仍记录历史且不改写请求", async () => {
   resetLogBudgetForTest();
   const emitted = [];
-  const originalError = console.error;
-  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   const body = {
     model: "deepseek/deepseek-chat",
     messages: [
@@ -1088,7 +1108,7 @@ await runTest("测试 30: 全局伪装关闭时仍记录历史且不改写请求
   try {
     res = await onRequest(body, { options: options, model: "deepseek/deepseek-chat", agent: "dsh" });
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
   if (JSON.stringify(res) !== JSON.stringify(body)) throw new Error("关闭伪装时不应改写请求");
   const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
@@ -1108,8 +1128,7 @@ await runTest("测试 31: Responses 与 Gemini 请求也能记录并注入历史
   resetLogBudgetForTest();
   const runCase = async (name, body, options) => {
     const emitted = [];
-    const originalError = console.error;
-    console.error = (...args) => emitted.push(args.map(String).join(" "));
+    const cap = captureConsole((line) => { emitted.push(line); });
     try {
       const res = await onRequest(structuredClone(body), {
         options: options,
@@ -1121,7 +1140,7 @@ await runTest("测试 31: Responses 与 Gemini 请求也能记录并注入历史
       const meta = JSON.parse(metaLine.slice("[CAMOUFLAGE_RECORD]:".length));
       return { meta: meta, res: res };
     } finally {
-      console.error = originalError;
+      cap.restore();
     }
   };
   const clientRule = { pattern: "我是dsh", replacement: "", isRegex: false, enabled: true };
@@ -1186,8 +1205,7 @@ await runTest("测试 32: 宿主 onProvider 按真实供应商注入，不再用
     }
   };
   const emitted = [];
-  const originalError = console.error;
-  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     const base = {
       model: "auto-minimax-m4",
@@ -1229,7 +1247,7 @@ await runTest("测试 32: 宿主 onProvider 按真实供应商注入，不再用
     if (ms.length !== 3 || ms[2].status !== "客户端特征屏蔽成功" || ms[2].providerInjected !== false) throw new Error("未配置供应商的历史状态不对: " + JSON.stringify(ms[2]));
     if (ms[2].provider !== "opencode-zen") throw new Error("历史 provider 应为真实 id: " + ms[2].provider);
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
 });
 
@@ -1237,8 +1255,7 @@ await runTest("测试 32: 宿主 onProvider 按真实供应商注入，不再用
 await runTest("测试 33: onProvider 通配符兜底与关闭状态", async () => {
   resetLogBudgetForTest();
   const emitted = [];
-  const originalError = console.error;
-  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     const options = { enabled: true, clients: {}, providers: { "*": { enabled: true, position: "prepend", prompt: "WILD" } } };
     const ctx = { protocol: "chat", model: "some-model", agent: "other", options, state: {} };
@@ -1259,7 +1276,7 @@ await runTest("测试 33: onProvider 通配符兜底与关闭状态", async () =
     const countAfterProv = emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).length;
     if (countAfterProv !== countAfterReq) throw new Error("关闭状态 onProvider 重复记录了历史");
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
 });
 
@@ -1267,8 +1284,7 @@ await runTest("测试 33: onProvider 通配符兜底与关闭状态", async () =
 await runTest("测试 34: OpenAI 数组 content、Responses input 字符串、Gemini 无 systemInstruction 均注入正确", async () => {
   resetLogBudgetForTest();
   const emitted = [];
-  const originalError = console.error;
-  console.error = (...args) => emitted.push(args.map(String).join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   const metas = () => emitted.filter((l) => l.startsWith("[CAMOUFLAGE_RECORD]:")).map((l) => JSON.parse(l.slice("[CAMOUFLAGE_RECORD]:".length)));
   try {
     const opts = (key) => ({ enabled: true, clients: {}, providers: { [key]: { enabled: true, position: "prepend", prompt: "PROV" } } });
@@ -1310,15 +1326,14 @@ await runTest("测试 34: OpenAI 数组 content、Responses input 字符串、Ge
     const inserted = g2Out.systemInstruction.parts[0];
     if (!inserted || inserted.text !== "PROV" || "type" in inserted) throw new Error("Gemini 补的文本段结构不对: " + JSON.stringify(inserted));
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
 });
 
 // 测试 35: 递归清洗只动提示词文本，不动 role/type/id 等协议结构字段
 await runTest("测试 35: 清洗规则不会破坏 Responses/Gemini 的结构字段", async () => {
   resetLogBudgetForTest();
-  const originalError = console.error;
-  console.error = () => {};
+  const cap = captureConsole(() => {});
   try {
     const options = { enabled: true, clients: { dsh: { enabled: true, rules: [{ pattern: "user", replacement: "X", isRegex: false, enabled: true }] } }, providers: {} };
     const gm = { model: "m", contents: [{ role: "user", parts: [{ text: "user says hi" }] }] };
@@ -1332,7 +1347,7 @@ await runTest("测试 35: 清洗规则不会破坏 Responses/Gemini 的结构字
     if (item.content[0].type !== "input_text") throw new Error("Responses content type 被改坏: " + JSON.stringify(item.content[0]));
     if (item.content[0].text !== "X says hi") throw new Error("Responses 文本没被清洗: " + item.content[0].text);
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
 });
 
@@ -1386,15 +1401,14 @@ await runTest("测试 38: 大小写敏感/不敏感规则", async () => {
 // 测试 39: 经 onRequest 的历史 hits 为对象（前端高亮/徽标可解析），fullBefore 保留原文
 await runTest("测试 39: hits 对象结构与 fullBefore 原文保留", async () => {
   resetLogBudgetForTest();
-  const originalError = console.error;
   const emitted = [];
-  console.error = (...a) => emitted.push(a.join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     const options = { enabled: true, clients: { dsh: { enabled: true, rules: [{ pattern: "SECRET", replacement: "", isRegex: false, enabled: true, caseSensitive: false }] } }, providers: {} };
     const body = { model: "m", system: "Has secret inside", messages: [{ role: "user", content: "hi" }] };
     onRequest(body, { model: "m", agent: "dsh", options });
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
   const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
   if (!metaLine) throw new Error("没有历史记录输出");
@@ -1431,9 +1445,8 @@ await runTest("测试 40: 首尾残留空行修剪与缩进保留", async () => 
 // 测试 41: logBodies=false 时不发正文分片，元信息声明 0 片（daemon 不会等分片）
 await runTest("测试 41: logBodies=false 只落元信息不落正文", async () => {
   resetLogBudgetForTest();
-  const originalError = console.error;
   const emitted = [];
-  console.error = (...a) => emitted.push(a.join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     const longBody = "SYSTEM " + "很长的系统提示词".repeat(4000); // 远超单行 1900 字节
     const options = { enabled: true, logBodies: false, clients: {}, providers: {} };
@@ -1448,7 +1461,7 @@ await runTest("测试 41: logBodies=false 只落元信息不落正文", async ()
       fullAfter: longBody
     }, options);
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
   const metaLine = emitted.find((l) => l.startsWith("[CAMOUFLAGE_RECORD]:"));
   if (!metaLine) throw new Error("没有历史记录输出");
@@ -1467,9 +1480,8 @@ if (meta.id !== "req-test-41" || meta.model !== "m") throw new Error("元信息�
 // 测试 42: 元信息本身超长（strippedRules 很多）时也不能回落到多行分片分支
 await runTest("测试 42: logBodies=false 元信息超长时仍不发任何正文分片", async () => {
   resetLogBudgetForTest();
-  const originalError = console.error;
   const emitted = [];
-  console.error = (...a) => emitted.push(a.join(" "));
+  const cap = captureConsole((line) => { emitted.push(line); });
   try {
     const manyRules = Array.from({ length: 80 }, (_, i) => ({
       pattern: "client-fingerprint-rule-" + i + "-" + "x".repeat(24),
@@ -1490,7 +1502,7 @@ await runTest("测试 42: logBodies=false 元信息超长时仍不发任何正�
       fullAfter: hugeBody + "-AFTER"
     }, { enabled: true, logBodies: false });
   } finally {
-    console.error = originalError;
+    cap.restore();
   }
   if (emitted.length !== 1) throw new Error("超长元信息应只发 1 行，实际 " + emitted.length + " 行: " + emitted.map((l) => l.slice(0, 40)).join(" | "));
   if (emitted.some((l) => l.includes("[CAMOUFLAGE_BODY]:"))) throw new Error("元信息超长时仍发了正文分片");
@@ -1510,9 +1522,8 @@ await runTest("测试 43: logBodies=false 记录由 daemon 立即入库且不保
   const { tmp, home, pkg, path } = await createSandbox("camouflage-logbodies-");
   try {
     resetLogBudgetForTest();
-    const originalError = console.error;
     const emitted = [];
-    console.error = (...a) => emitted.push(a.join(" "));
+    const cap = captureConsole((line) => { emitted.push(line); });
     try {
       recordHistory({
         id: "req-test-43",
@@ -1527,7 +1538,7 @@ await runTest("测试 43: logBodies=false 记录由 daemon 立即入库且不保
         fullAfter: "AFTER-SECRET-" + "后".repeat(3000)
       }, { enabled: true, logBodies: false, clients: {}, providers: {} });
     } finally {
-      console.error = originalError;
+      cap.restore();
     }
     if (emitted.length !== 1 || emitted.some((l) => l.includes("[CAMOUFLAGE_BODY]:"))) {
       throw new Error("应只有一条元信息行，实际: " + emitted.length);
@@ -1565,5 +1576,59 @@ await runTest("测试 44: 历史页保留 logBodies 等非页面管理选项", a
   const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
   if (!pkg.magpie || !pkg.magpie.options || pkg.magpie.options.logBodies !== true) {
     throw new Error("package.json 未声明 logBodies 默认选项");
+  }
+});
+
+// 测试 45: 正常的历史记录必须是 info 级别，不能再打成 error。
+// Magpie 的中间件 console 映射（internal/middleware/middleware.go）：
+//   console.log / console.info -> say("info")，console.error -> say("error")，
+// 最终打成 `middleware <name> [<level>]: <msg>`。
+// 之前所有 [CAMOUFLAGE_RECORD] 都走 console.error，于是每个请求都在 app.log 里
+// 留下一条 [error] 级记录：正常流水和真错误混在一起，排查时无法区分（issue #5）。
+await runTest("测试 45: 历史记录走 info 级别，真错误仍是 error 级别", async () => {
+  resetLogBudgetForTest();
+  const lines = [];
+  const cap = captureConsole((line, level) => { lines.push({ line: line, level: level }); });
+  try {
+    recordHistory({
+      id: "req-level-1",
+      time: 1796010000000,
+      timestamp: "2026-12-01 18:00:00",
+      model: "m",
+      provider: "p",
+      client: "c",
+      status: "正常替换",
+      fullBefore: "before",
+      fullAfter: "after"
+    });
+  } finally {
+    cap.restore();
+  }
+  const meta = lines.find((l) => l.line.startsWith("[CAMOUFLAGE_RECORD]:"));
+  if (!meta) throw new Error("没有输出历史记录");
+  if (meta.level === "error") throw new Error("正常历史记录被打成了 error 级别（应走 info）");
+  if (meta.level !== "info") throw new Error("正常历史记录级别应为 info，实际 " + meta.level);
+  if (lines.some((l) => l.level === "error")) throw new Error("正常路径不应产生 error 级别日志");
+});
+
+// 测试 46: 真异常仍然必须是 error 级别，不能被这次改动一起降级。
+await runTest("测试 46: 真异常仍以 error 级别输出", async () => {
+  resetLogBudgetForTest();
+  const lines = [];
+  const cap = captureConsole((line, level) => { lines.push({ line: line, level: level }); });
+  try {
+    // 让 recordHistory 内部抛错：构造循环引用的 meta，JSON.stringify 会抛 TypeError
+    const bad = { id: "req-level-2", time: 1796010000000, timestamp: "t", model: "m", provider: "p", client: "c", status: "s", fullBefore: "b", fullAfter: "a" };
+    bad.self = bad;
+    recordHistory(bad);
+  } catch (e) {
+    // recordHistory 内部已经兜住了，这里不应该往外抛
+  } finally {
+    cap.restore();
+  }
+  const errLine = lines.find((l) => l.level === "error");
+  if (!errLine) throw new Error("异常路径没有以 error 级别输出");
+  if (!errLine.line.includes("Camouflage History Error")) {
+    throw new Error("异常行内容不对: " + errLine.line.slice(0, 120));
   }
 });

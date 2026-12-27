@@ -45,6 +45,7 @@ Automatically appends required camouflage prompts when routing to configured pro
   * Inspect side-by-side Before/After diffs of modified system prompts;
   * View true upstream provider routes and rule hit statistics;
   * Set plugin option `logBodies: false` to disable body retention: only a metadata `[CAMOUFLAGE_RECORD]` line is written (`bodiesOmitted: true`, `bodyParts` 0/0), with no `[CAMOUFLAGE_BODY]` chunks; time, model, provider, status and matched rules are still recorded.
+  * History records are logged at **info** level (`middleware magpie-camouflage [info]: [CAMOUFLAGE_RECORD]:...`); only real failures use `[error]`, so normal traffic no longer masquerades as errors.
 
 ---
 
